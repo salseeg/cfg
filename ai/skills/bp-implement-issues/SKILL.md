@@ -43,9 +43,15 @@ Wait for the fork to complete.
 
 Take the fork's summary and overwrite `<scratchpad>/bp-implement-journal.md` with it. Always overwrite, never append — the journal holds only the latest run's state.
 
-### 4. Stop
+### 4. Loop or stop
 
-Do not continue or ask follow-up questions. The journal is the final output of this run.
+If the fork's summary shows work was done (any section in **Completed** or **Feedback addressed** is non-empty), loop back to **step 2** — launch a new fork with the updated journal. This continues until a cycle produces no new work.
+
+Stop when:
+- The fork found nothing implementable (no `ready` + `go` issues, no PR feedback)
+- The fork's **Completed** and **Feedback addressed** sections are both empty
+
+On stop, print the final journal as the output.
 
 ---
 
