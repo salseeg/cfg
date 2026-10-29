@@ -1,5 +1,5 @@
 ---
-description: Pick up unblocked GitHub issues and implement them, one PR per issue. Works through the dependency tree created by /bp-spec-to-issues, creating branches and PRs in the appropriate repo.
+description: Pick up unblocked GitHub issues and implement them, one PR per issue. Works through the dependency tree created by /bp-spec-to-issues, creating branches and PRs. Detects the GitHub repo from git remotes.
 allowed-tools: Bash, Read, Write, Edit, Agent, AskUserQuestion, WebFetch
 ---
 
@@ -12,7 +12,19 @@ Pick up unblocked issues from a spec's dependency tree and implement them, creat
 The user may provide:
 - A spec label (e.g., `spec:vouch-expiry`) — find all issues with that label
 - Specific issue numbers (e.g., `#101, #103`)
-- Nothing — find all `ready` issues in Buckitup-chat/chat
+- Nothing — find all `ready` + `go` issues in the current project's GitHub repo
+
+## Repo detection
+
+Derive the GitHub `OWNER/REPO` from the current working directory's git remote:
+
+```bash
+gh repo view --json nameWithOwner --jq '.nameWithOwner'
+```
+
+If the project is a monorepo with multiple sub-directories that have their own git remotes, detect each sub-repo the same way from within its directory. Issues are tracked in whichever repo they belong to — the issue URL or `gh issue view` output includes the repo.
+
+Store the detected `OWNER/REPO` as `ISSUES_REPO` — this is used in all `gh` commands below.
 
 ## Procedure (Coordinator)
 
@@ -33,6 +45,7 @@ If it exists, read it. It contains a summary from the previous run (issues imple
 Launch a single fork (`subagent_type: "fork"`) with a directive to execute one implementation cycle. The fork inherits full context including these instructions.
 
 The fork directive must include:
+- The detected `ISSUES_REPO`
 - The journal content (quote it verbatim if it exists, or say "No prior journal — fresh start")
 - The user's input (spec label, issue numbers, or "find all ready+go issues")
 - The instruction: **"Execute one implementation cycle per the Fork Instructions below. End with the journal summary in the exact format specified."**
@@ -59,40 +72,42 @@ On stop, print the final journal as the output.
 
 These steps are executed by the fork, not the coordinator. The fork does all heavy work: git, file editing, tests, GitHub API calls. End with a structured summary.
 
+`ISSUES_REPO` below refers to the `OWNER/REPO` passed by the coordinator.
+
 ### Step 0. Check for PR feedback
 
-Before picking up new work, check all open PRs for unaddressed review feedback:
+Before picking up new work, check open PRs by the current user for unaddressed review feedback:
 
 ```bash
-for repo in chat chat-frontend; do
-  gh pr list -R "Buckitup-chat/$repo" --author "@me" --state open --json number,title,headRefName,url
-done
+gh pr list -R "$ISSUES_REPO" --author "@me" --state open --json number,title,headRefName,url
 ```
+
+If the project spans multiple repos (monorepo with sub-repos that have different remotes), check each.
 
 For each open PR, check if there are review comments newer than the last commit:
 
 ```bash
-LAST_COMMIT_DATE=$(gh pr view <number> -R Buckitup-chat/<repo> --json commits --jq '.commits[-1].committedDate')
-gh api "repos/Buckitup-chat/<repo>/pulls/<number>/comments" --jq "[.[] | select(.updated_at > \"$LAST_COMMIT_DATE\")] | length"
-gh api "repos/Buckitup-chat/<repo>/pulls/<number>/reviews" --jq "[.[] | select(.submitted_at > \"$LAST_COMMIT_DATE\" and .state != \"APPROVED\" and .state != \"PENDING\")] | length"
+LAST_COMMIT_DATE=$(gh pr view <number> -R "$ISSUES_REPO" --json commits --jq '.commits[-1].committedDate')
+gh api "repos/$ISSUES_REPO/pulls/<number>/comments" --jq "[.[] | select(.updated_at > \"$LAST_COMMIT_DATE\")] | length"
+gh api "repos/$ISSUES_REPO/pulls/<number>/reviews" --jq "[.[] | select(.submitted_at > \"$LAST_COMMIT_DATE\" and .state != \"APPROVED\" and .state != \"PENDING\")] | length"
 ```
 
 If there is unaddressed feedback:
 
 1. Switch to that branch, pull latest
 2. Read the feedback (inline comments + review body)
-3. Fix each point. Run format, credo, tests.
+3. Fix each point. Run the project's lint/format/test commands.
 4. Commit as a new commit (never amend), push
-5. Return to main
+5. Return to the default branch
 
 ### Step 1. Find implementable issues
 
 ```bash
 # By spec label — requires both `ready` and `go`
-gh issue list -R Buckitup-chat/chat --label "spec:<slug>" --label "ready" --label "go" --state open --json number,title,labels,body
+gh issue list -R "$ISSUES_REPO" --label "spec:<slug>" --label "ready" --label "go" --state open --json number,title,labels,body
 
 # Or all approved issues
-gh issue list -R Buckitup-chat/chat --label "ready" --label "go" --state open --json number,title,labels,body
+gh issue list -R "$ISSUES_REPO" --label "ready" --label "go" --state open --json number,title,labels,body
 ```
 
 If no `ready` + `go` issues exist, check if any `blocked` issues have had their dependencies merged. For unblocked ones: remove `blocked`, add `ready`. They still need `go` from the user.
@@ -110,45 +125,38 @@ Skip issues already marked as completed in the journal from the coordinator.
 
 Read the full issue body:
 ```bash
-gh issue view <number> -R Buckitup-chat/chat
+gh issue view <number> -R "$ISSUES_REPO"
 ```
 
-### Step 3. Determine target repo
+### Step 3. Determine target directory
 
-From the issue title prefix:
-- `[chat]` → `chat/`
-- `[platform]` → `platform/`
-- `[toolbox]` → `toolbox/`
-- `[frontend]` → `chat-frontend/`
+If the issue title has a bracketed prefix like `[subproject]`, use that as the working directory. Otherwise, use the repo root. Verify the directory exists and has a git remote before proceeding.
 
 ### Step 4. Create a branch
 
 ```bash
-cd <repo>/
-git checkout main
-git pull origin main
+cd <target-dir>/
+DEFAULT_BRANCH=$(gh repo view -R "$ISSUES_REPO" --json defaultBranchRef --jq '.defaultBranchRef.name')
+git checkout "$DEFAULT_BRANCH"
+git pull origin "$DEFAULT_BRANCH"
 git checkout -b <issue-number>-<short-slug>
 ```
 
 ### Step 5. Implement
 
 Follow the issue's scope and acceptance criteria:
-- Read the relevant `CLAUDE.md` and `STYLE.md` for the target repo
-- Run `graphify query` before exploring unfamiliar code
-- Follow the 300-line file limit for chat
-- Use pipelines, `then/2`, `tap/2`, `with` patterns per STYLE.md
+- Read the relevant `CLAUDE.md` and `STYLE.md` for the target directory if they exist
+- If `graphify-out/graph.json` exists, run `graphify query` before exploring unfamiliar code
+- Follow any file-length limits or style rules defined in project instructions
 
-Verify each acceptance criterion:
-- `mix test <path>` or `make test`
-- `mix format --check-formatted`, `mix credo --strict`
+Verify each acceptance criterion using the project's own toolchain:
+- Run the project's test command against relevant files
+- Run the project's format/lint checks
 
 ### Step 6. Commit and push
 
 ```bash
-mix format
-mix credo --strict
-mix test <relevant_test_files>
-
+# Run project-specific checks (format, lint, tests) before committing
 git add <specific-files>
 git commit -m "$(cat <<'EOF'
 <descriptive message>
@@ -164,13 +172,13 @@ git push -u origin <branch-name>
 ### Step 7. Create PR
 
 ```bash
-gh pr create -R Buckitup-chat/<repo> \
+gh pr create -R "$ISSUES_REPO" \
   --title "<issue title>" \
   --body "$(cat <<'EOF'
 ## Summary
 <what this PR does, 1-3 bullets>
 
-Closes Buckitup-chat/chat#<issue-number>
+Closes <ISSUES_REPO>#<issue-number>
 
 ## Acceptance criteria
 - [x] criterion 1
@@ -190,14 +198,14 @@ EOF
 ### Step 8. Update issue labels
 
 ```bash
-gh issue edit <number> -R Buckitup-chat/chat --remove-label "ready" --add-label "in-progress"
+gh issue edit <number> -R "$ISSUES_REPO" --remove-label "ready" --add-label "in-progress"
 ```
 
 ### Step 9. Unblock downstream
 
 Check blocked issues whose dependencies are all closed/merged:
 ```bash
-gh issue list -R Buckitup-chat/chat --label "blocked" --state open --json number,body
+gh issue list -R "$ISSUES_REPO" --label "blocked" --state open --json number,body
 ```
 
 For unblocked ones: remove `blocked`, add `ready`. They still need `go`.
@@ -208,6 +216,7 @@ The fork's final message MUST be a structured summary in this exact format — n
 
 ```markdown
 # Implement Issues — Session Journal
+Repo: <ISSUES_REPO>
 Updated: <timestamp>
 
 ## Completed
@@ -238,5 +247,5 @@ Include ALL issues from the prior journal (carried forward) plus anything new fr
 - **One PR per issue. No exceptions.**
 - **One issue per fork.** The fork implements exactly one issue (plus any PR feedback), then returns.
 - **Don't over-implement.** Stick to the issue's scope.
-- **Check before push.** `mix format`, `mix credo --strict`, relevant tests.
+- **Check before push.** Run the project's format, lint, and test commands.
 - When addressing PR feedback, create a new commit (never amend).
