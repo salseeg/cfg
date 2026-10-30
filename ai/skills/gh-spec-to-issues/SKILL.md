@@ -1,11 +1,23 @@
 ---
-description: Split a spec into GitHub issues with a dependency tree. Takes a spec (file path, URL, or inline) and creates issues in Buckitup-chat/chat with dependency labels and cross-references.
+description: Split a spec into GitHub issues with a dependency tree. Takes a spec (file path, URL, or inline) and creates issues with dependency labels and cross-references. Detects the GitHub repo from git remotes.
 allowed-tools: Bash, Read, Write, Edit, WebFetch, WebSearch, Agent, AskUserQuestion
 ---
 
 # Spec → Issues
 
-Decompose a spec into GitHub issues with a dependency tree. Each issue becomes one PR later (via `/bp-implement-issues`).
+Decompose a spec into GitHub issues with a dependency tree. Each issue becomes one PR later (via `/gh-implement-issues`).
+
+## Repo detection
+
+Derive the GitHub `OWNER/REPO` from the current working directory's git remote:
+
+```bash
+gh repo view --json nameWithOwner --jq '.nameWithOwner'
+```
+
+Store as `ISSUES_REPO` — used in all `gh` commands below.
+
+If the project is a monorepo with sub-directories that have their own git remotes, detect each and note which sub-repos exist. Issues are created in `ISSUES_REPO` by default; the user can override if issues should go elsewhere.
 
 ## Input
 
@@ -25,7 +37,7 @@ Read the full spec. Identify:
 - The goal / user-facing outcome
 - Distinct functional pieces
 - Technical constraints or risks
-- Which repo(s) are affected (`chat`, `platform`, `toolbox`, `chat-frontend`)
+- Which parts of the project are affected (sub-projects, directories, modules)
 
 ### 2. Decompose into tickets
 
@@ -42,7 +54,7 @@ Split the spec into the **smallest independently-deliverable** units that:
 - Refactoring prerequisites separate from the feature that needs them
 
 **Each ticket gets:**
-- A concise title (`[repo] action: subject` — e.g., `[chat] add: VouchToken expiry field`)
+- A concise title (`[subproject] action: subject` — e.g., `[api] add: token expiry field`). Use `[subproject]` prefix when the project has distinct sub-projects; omit for single-repo projects.
 - A body with:
   - **Context**: one sentence linking back to the spec/goal
   - **Scope**: what to implement (be specific — modules, functions, files)
@@ -71,7 +83,7 @@ For each ticket (and for the overall plan), create diagrams that show **what cha
 **What to diagram (pick what fits each ticket):**
 - **Data flow** — how data moves through new/modified modules
 - **Schema changes** — new tables, fields, relations (ER diagram)
-- **Component tree** — LiveView/LiveComponent hierarchy changes
+- **Component tree** — UI component hierarchy changes
 - **Sequence** — interaction between processes, services, or user ↔ system
 - **State machine** — if the ticket introduces state transitions
 - **Before/after** — side-by-side showing what the change replaces
@@ -84,7 +96,7 @@ Use Mermaid fenced blocks in issue bodies:
 ````markdown
 ```mermaid
 graph TD
-  A[VouchToken] -->|has| B[expiry field]
+  A[Module] -->|has| B[new field]
   B --> C[validation check]
 ```
 ````
@@ -118,12 +130,10 @@ Ask the user to confirm, adjust grouping, or re-split before proceeding.
 
 ### 6. Create issues on GitHub
 
-All issues go to `Buckitup-chat/chat` (per project convention). Use `platform` label for platform-only tickets.
-
 Create in dependency order (Layer 0 first) so that `Depends on: #N` references are available for later layers.
 
 ```bash
-gh issue create -R Buckitup-chat/chat \
+gh issue create -R "$ISSUES_REPO" \
   --title "<title>" \
   --label "<labels>" \
   --body "$(cat <<'EOF'
@@ -155,11 +165,11 @@ EOF
 **Labels to apply:**
 - `spec:<spec-slug>` — groups all issues from this spec (create label if needed)
 - `layer:0` / `layer:1` / `layer:2` — implementation order
-- `platform` — if the ticket is platform-specific
 - `ready` — for Layer 0 tickets (no blockers, awaiting user review)
 - `blocked` — for tickets with unmerged dependencies
+- Additional labels as appropriate for the project (e.g., sub-project names)
 
-> **Note:** Do NOT add the `go` label. The user reviews each issue and adds `go` manually to approve it for implementation. `/bp-implement-issues` only picks up issues that have both `ready` and `go`.
+> **Note:** Do NOT add the `go` label. The user reviews each issue and adds `go` manually to approve it for implementation. `/gh-implement-issues` only picks up issues that have both `ready` and `go`.
 
 ### 7. Cross-reference
 
@@ -173,18 +183,18 @@ After all issues are created:
 Print the final tree with issue numbers and links:
 
 ```
-Spec: <name> — <N> issues created
+Spec: <name> — <N> issues created in <ISSUES_REPO>
 
 Layer 0 (ready — add `go` label to approve for implementation):
-  #101 [chat] add: VouchToken expiry field
-  #102 [chat] add: expiry check in vouch validation
+  #101 [subproject] add: token expiry field
+  #102 [subproject] add: expiry check in validation
 
 Layer 1 (blocked):
-  #103 [chat] add: expiry UI in vouch dialog → depends on #101
-  #104 [platform] add: expiry sync handling → depends on #101
+  #103 [subproject] add: expiry UI in dialog → depends on #101
+  #104 [subproject] add: expiry sync handling → depends on #101
 
 Layer 2 (blocked):
-  #105 [chat] add: auto-renewal flow → depends on #103, #104
+  #105 [subproject] add: auto-renewal flow → depends on #103, #104
 ```
 
 Remind the user: review each issue and add the `go` label when satisfied with scope and criteria.

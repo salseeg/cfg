@@ -1,5 +1,5 @@
 ---
-description: Pick up unblocked GitHub issues and implement them, one PR per issue. Works through the dependency tree created by /bp-spec-to-issues, creating branches and PRs. Detects the GitHub repo from git remotes.
+description: Pick up unblocked GitHub issues and implement them, one PR per issue. Works through the dependency tree created by /gh-spec-to-issues, creating branches and PRs. Detects the GitHub repo from git remotes.
 allowed-tools: Bash, Read, Write, Edit, Agent, AskUserQuestion, WebFetch
 ---
 
@@ -35,7 +35,7 @@ The coordinator runs in the main context. It is lightweight — no file reads, n
 Check the scratchpad directory for a journal from a prior run:
 
 ```
-<scratchpad>/bp-implement-journal.md
+<scratchpad>/gh-implement-journal.md
 ```
 
 If it exists, read it. It contains a summary from the previous run (issues implemented, PRs created, issues unblocked). This is the fork's starting context.
@@ -54,7 +54,7 @@ Wait for the fork to complete.
 
 ### 3. Write journal
 
-Take the fork's summary and overwrite `<scratchpad>/bp-implement-journal.md` with it. Always overwrite, never append — the journal holds only the latest run's state.
+Take the fork's summary and overwrite `<scratchpad>/gh-implement-journal.md` with it. Always overwrite, never append — the journal holds only the latest run's state.
 
 ### 4. Loop or stop
 
