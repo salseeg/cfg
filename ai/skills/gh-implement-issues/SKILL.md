@@ -94,11 +94,26 @@ gh api "repos/$ISSUES_REPO/pulls/<number>/reviews" --jq "[.[] | select(.submitte
 
 If there is unaddressed feedback:
 
-1. Switch to that branch, pull latest
+1. Switch to that branch, pull latest (for a stacked PR: `gh stack checkout <pr-number>`)
 2. Read the feedback (inline comments + review body)
 3. Fix each point. Run the project's lint/format/test commands.
-4. Commit as a new commit (never amend), push
+4. Commit as a new commit (never amend), push. If the branch is part of a stack, propagate the fix to the layers above:
+   ```bash
+   gh stack rebase --upstack   # on conflict: resolve, git add, gh stack rebase --continue
+   gh stack push
+   ```
 5. Return to the default branch
+
+### Step 0.5. Sync stacks
+
+If `gh stack` is available (see **Stacking** below), bring local stacks up to date with merges that happened since the last run:
+
+```bash
+gh stack view --json            # list tracked stacks; repeat per stack via gh stack checkout
+gh stack sync --prune           # fetch, rebase onto trunk, retarget PRs whose base merged, drop merged branches
+```
+
+If `sync` stops on a conflict, resolve it like a rebase conflict, run the project's tests, and note it in the journal.
 
 ### Step 1. Find implementable issues
 
@@ -110,7 +125,7 @@ gh issue list -R "$ISSUES_REPO" --label "spec:<slug>" --label "ready" --label "g
 gh issue list -R "$ISSUES_REPO" --label "ready" --label "go" --state open --json number,title,labels,body
 ```
 
-If no `ready` + `go` issues exist, check if any `blocked` issues have had their dependencies merged. For unblocked ones: remove `blocked`, add `ready`. They still need `go` from the user.
+If no `ready` + `go` issues exist, check if any `blocked` issues have become unblocked — dependencies merged, or **stackable** (see **Stacking**). For unblocked ones: remove `blocked`, add `ready` (plus `stacked` if stackable). They still need `go` from the user.
 
 If nothing is implementable, skip to the summary.
 
@@ -134,6 +149,8 @@ If the issue title has a bracketed prefix like `[subproject]`, use that as the w
 
 ### Step 4. Create a branch
 
+Re-check the issue's `Depends on:` list. If every dependency is closed/merged, branch from the default branch:
+
 ```bash
 cd <target-dir>/
 DEFAULT_BRANCH=$(gh repo view -R "$ISSUES_REPO" --json defaultBranchRef --jq '.defaultBranchRef.name')
@@ -141,6 +158,17 @@ git checkout "$DEFAULT_BRANCH"
 git pull origin "$DEFAULT_BRANCH"
 git checkout -b <issue-number>-<short-slug>
 ```
+
+If some dependencies are still open PRs and the issue is stackable, add a layer on top of the stack instead:
+
+```bash
+cd <target-dir>/
+gh stack checkout <top-dep-pr-number>   # adopts remote stack locally if needed; puts you on the top branch
+gh stack rebase                         # make sure the stack is current with trunk
+gh stack add <issue-number>-<short-slug>
+```
+
+If the dependency PR is not yet part of a stack (it was created as a plain PR), turn it into one first: `gh stack init <dep-branch>` (adopts the existing branch), then `gh stack add`.
 
 ### Step 5. Implement
 
@@ -163,13 +191,24 @@ git commit -m "$(cat <<'EOF'
 
 Closes #<issue-number>
 
-Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
 EOF
 )"
 git push -u origin <branch-name>
 ```
 
+For a stacked branch use `gh stack push` instead of `git push` — it pushes all layers atomically.
+
 ### Step 7. Create PR
+
+**Stacked branch:** create the PR with the regular `gh pr create` below, but pass `--base <branch-of-layer-below>` so reviewers see only this layer's diff. Then link it into the stack:
+
+```bash
+gh stack link <dep-pr-number> <this-branch>   # or: gh stack submit --auto, then gh pr edit to set title/body
+```
+
+Put `Stacked on #<dep-pr>` in the PR's **Dependencies** section and state that it must merge after that PR.
+
+**Plain branch:**
 
 ```bash
 gh pr create -R "$ISSUES_REPO" \
@@ -208,7 +247,9 @@ Check blocked issues whose dependencies are all closed/merged:
 gh issue list -R "$ISSUES_REPO" --label "blocked" --state open --json number,body
 ```
 
-For unblocked ones: remove `blocked`, add `ready`. They still need `go`.
+Also check blocked issues whose remaining open dependencies are now stackable (typically: the issue just implemented was their only open dependency).
+
+For unblocked ones: remove `blocked`, add `ready` (and `stacked` if stackable rather than merged). They still need `go`.
 
 ### Fork output
 
@@ -220,7 +261,10 @@ Repo: <ISSUES_REPO>
 Updated: <timestamp>
 
 ## Completed
-- #<num> — <title> — PR: <url> — <status: open|merged>
+- #<num> — <title> — PR: <url> — <status: open|merged> — <stacked on #<dep-pr> | base: <default-branch>>
+
+## Stacks
+- <bottom-branch> → … → <top-branch> (PRs #a → #b → #c)
 
 ## Feedback addressed
 - #<num> — <summary of changes>
@@ -242,10 +286,31 @@ Include ALL issues from the prior journal (carried forward) plus anything new fr
 
 ---
 
+## Stacking
+
+Layered issues (`layer:N` depends on `layer:N-1`) don't have to wait for the lower PR to merge: the next layer can be built on top of the unmerged branch as a stacked PR, using the official `gh stack` extension (`github/gh-stack`).
+
+**Availability:** `gh stack --version` succeeds. If the extension is not installed, don't install it — fall back to the classic flow (wait for merge) and add a note to the journal suggesting `gh extension install github/gh-stack`.
+
+**An issue is stackable when all of these hold:**
+- Every dependency is either merged/closed, or has an open PR in the **same repo and same target directory**
+- All open dependency PRs lie on **one** stack, and the top branch of that stack is one of them (adding on top won't drag unrelated changes into the new PR)
+- No open dependency PR has `CHANGES_REQUESTED` review state — don't build on a layer that is about to change shape
+
+Not stackable → stays `blocked` until merges make it stackable or fully unblocked. Typical cases:
+- **Fan-out** (`#103` and `#104` both depend on `#101`): the first one picked stacks on `#101`; the sibling waits, because `#101`'s stack top is now `#103`
+- **Fan-in** (`#105` depends on `#103` and `#104` in different stacks): waits until all but one chain is merged
+
+**Merging** is the user's call. Point them at `gh stack merge` (merges bottom-up, retargeting the rest) — never merge from the fork.
+
+---
+
 ## Rules
 
 - **One PR per issue. No exceptions.**
 - **One issue per fork.** The fork implements exactly one issue (plus any PR feedback), then returns.
 - **Don't over-implement.** Stick to the issue's scope.
 - **Check before push.** Run the project's format, lint, and test commands.
-- When addressing PR feedback, create a new commit (never amend).
+- When addressing PR feedback, create a new commit (never amend). Rebasing upper stack layers via `gh stack rebase` is fine.
+- **Never stack across repos or target directories.** A stack lives in one git repo.
+- **Never merge PRs.** Stack or not, merging stays with the user.
