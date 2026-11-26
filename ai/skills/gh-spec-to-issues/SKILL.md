@@ -39,6 +39,14 @@ Read the full spec. Identify:
 - Technical constraints or risks
 - Which parts of the project are affected (sub-projects, directories, modules)
 
+**Ground the spec in the code.** For each affected area, locate the actual modules, functions, and files before decomposing:
+- If `graphify-out/graph.json` exists, run `graphify query "<area or concept>"` (and `graphify path "<A>" "<B>"` for cross-area links) first
+- Then read the key modules it points to — enough to know what exists, what must change, and what depends on it
+
+While exploring, also collect **what can be leveraged**: existing functions, helpers, behaviours, schemas, components, test fixtures, libraries already in deps, and established patterns (a similar feature implemented elsewhere to mirror). These feed each ticket's **Technical notes**.
+
+Every ticket's **Scope** must name concrete modules/functions/files found this way, not abstract components. Hidden coupling discovered here (shared schemas, sync endpoints consumed by other repos, cross-project calls) becomes explicit dependencies in step 3.
+
 ### 2. Decompose into tickets
 
 Split the spec into the **smallest independently-deliverable** units that:
@@ -58,6 +66,7 @@ Split the spec into the **smallest independently-deliverable** units that:
 - A body with:
   - **Context**: one sentence linking back to the spec/goal
   - **Scope**: what to implement (be specific — modules, functions, files)
+  - **Technical notes**: what to leverage to achieve the goal — existing modules/functions to call or extend (`Module.fun/arity` with file path), patterns or prior implementations to mirror, libraries already in deps, test helpers/fixtures to reuse, and gotchas found in the code (invariants, coupling, ordering constraints). Each note says *what* to use and *why/how* it helps. No speculative code — point to what exists.
   - **Acceptance criteria**: concrete checkable items
   - **Out of scope**: what NOT to do (prevents scope creep)
   - **Depends on**: `#<issue-number>` references (added after creation, see step 3)
@@ -121,8 +130,10 @@ graph TD
 ### Tickets (<count>)
 1. **<title>** — <one-line scope> [independent]
    > diagram: <brief description of what the per-ticket diagram will show>
+   > leverage: <key existing modules/patterns/helpers to build on>
 2. **<title>** — <one-line scope> [depends on: 1]
    > diagram: <brief description>
+   > leverage: <key existing modules/patterns/helpers>
 ...
 ```
 
@@ -147,6 +158,12 @@ gh issue create -R "$ISSUES_REPO" \
 
 ## Scope
 <what to implement>
+
+## Technical notes
+- **Leverage** `<Module.fun/arity>` (`path/to/file.ex`) — <what it gives and how to use it here>
+- **Mirror** <existing feature/pattern> in `path/to/file.ex` — <what to copy structurally>
+- **Reuse** <test helper / fixture / dep library> — <for what>
+- **Watch out**: <invariant, coupling, or ordering constraint found in the code>
 
 ## Acceptance criteria
 - [ ] criterion 1

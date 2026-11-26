@@ -1,6 +1,6 @@
 ---
 description: Pick up unblocked GitHub issues and implement them, one PR per issue. Works through the dependency tree created by /gh-spec-to-issues, creating branches and PRs. Detects the GitHub repo from git remotes.
-allowed-tools: Bash, Read, Write, Edit, Agent, AskUserQuestion, WebFetch
+allowed-tools: Bash, Read, Write, Edit, Agent, AskUserQuestion, WebFetch, Skill
 ---
 
 # Implement Issues
@@ -58,13 +58,57 @@ Take the fork's summary and overwrite `<scratchpad>/gh-implement-journal.md` wit
 
 ### 4. Loop or stop
 
-If the fork's summary shows work was done (any section in **Completed** or **Feedback addressed** is non-empty), loop back to **step 2** — launch a new fork with the updated journal. This continues until a cycle produces no new work.
+If the fork's summary shows work was done (anything new this cycle in **Completed**, **Feedback addressed**, or **Closed** — closing issues can unblock downstream work), loop back to **step 2** — launch a new fork with the updated journal. This continues until a cycle produces no new work.
 
 Stop when:
 - The fork found nothing implementable (no `ready` + `go` issues, no PR feedback)
-- The fork's **Completed** and **Feedback addressed** sections are both empty
+- The fork added nothing new to **Completed**, **Feedback addressed**, or **Closed**
 
-On stop, print the final journal as the output.
+On stop, go to **step 5**.
+
+### 5. Final review report
+
+After the last cycle, gather fresh state (read-only `gh` calls only) and print a review report for the user. This replaces dumping the raw journal.
+
+```bash
+gh pr list -R "$ISSUES_REPO" --author "@me" --state open \
+  --json number,title,url,headRefName,baseRefName,labels,reviewDecision,isDraft,updatedAt
+gh issue list -R "$ISSUES_REPO" --label "ready" --state open \
+  --json number,title,url,labels,body
+```
+
+Filter issues to those **without** `go`. Use the journal to note which PRs got feedback fixes this session.
+
+Print exactly this shape:
+
+```markdown
+# Review report — <ISSUES_REPO>
+
+## PRs to review (in this order)
+1. [#<pr> — <title>](<url>) — closes #<issue> — <base: main | stacked on #<pr-below>> — <new | feedback addressed | CHANGES_REQUESTED still pending>
+2. ...
+
+## Issues awaiting `go` (in this order)
+1. [#<num> — <title>](<url>) — layer:<N> — <unblocks #a, #b | stacked on PR #x>
+2. ...
+
+## Notes
+- <anything needing attention: sync conflicts, stuck stacks, stacks paused on cross-repo merges (name the PR to merge), gh-stack missing, ...>
+```
+
+**PR order:**
+1. PRs with addressed feedback first (reviewer already has context)
+2. Then by stack: bottom layer before the layers above it (merge order is bottom-up)
+3. Then lower `layer:N` of the linked issue first
+4. Then the PR whose issue unblocks the most downstream issues
+5. Tie → oldest first
+
+**Issue order** (lacking `go`):
+1. Lower `layer:N` first
+2. Issues that would unblock the most downstream work
+3. Issues whose dependency PR is high in the PR review list (so they can be stacked right away)
+
+Omit empty sections; if both lists are empty, say so in one line.
 
 ---
 
@@ -73,6 +117,30 @@ On stop, print the final journal as the output.
 These steps are executed by the fork, not the coordinator. The fork does all heavy work: git, file editing, tests, GitHub API calls. End with a structured summary.
 
 `ISSUES_REPO` below refers to the `OWNER/REPO` passed by the coordinator.
+
+### Step -1. Close issues whose PRs are merged
+
+PRs into a non-default base (e.g. a long-lived feature branch) don't auto-close issues via `Closes #N`, so do it here — before checking PR feedback.
+
+```bash
+# Open issues this workflow touched
+gh issue list -R "$ISSUES_REPO" --state open --label "in-progress" --json number,title
+gh issue list -R "$ISSUES_REPO" --state open --label "in_review"   --json number,title
+# Recently merged PRs
+gh pr list -R "$ISSUES_REPO" --state merged --limit 100 \
+  --json number,url,headRefName,baseRefName,body,mergedAt
+```
+
+Match each open issue to a merged PR by any of: the journal's **Completed** entry, branch name `^<issue>-`, or `Closes …#<issue>` in the PR body.
+
+Close the issue only when the PR merged into a branch that is **not** the head of another open PR (i.e. the default branch or a long-lived base). A stacked PR merged into the layer below it hasn't landed yet — leave that issue open.
+
+```bash
+gh issue close <num> -R "$ISSUES_REPO" -c "Closed by merged PR #<pr> (into \`<base>\`)."
+gh issue edit <num> -R "$ISSUES_REPO" --remove-label "in-progress" --remove-label "in_review"
+```
+
+List closed issues in the journal under **Closed**.
 
 ### Step 0. Check for PR feedback
 
@@ -96,13 +164,14 @@ If there is unaddressed feedback:
 
 1. Switch to that branch, pull latest (for a stacked PR: `gh stack checkout <pr-number>`)
 2. Read the feedback (inline comments + review body)
-3. Fix each point. Run the project's lint/format/test commands.
-4. Commit as a new commit (never amend), push. If the branch is part of a stack, propagate the fix to the layers above:
+3. Fix each point. If the fixes touch `*.ex` / `*.exs` files, run the **style pass** (`as-me` skill on the changed files; see Step 5). Run the project's lint/format/test commands.
+4. Commit as a new commit (never amend), push. If the fix changes the shape of the change, refresh the PR's **Illustration** section. If the branch is part of a stack, propagate the fix to the layers above:
    ```bash
    gh stack rebase --upstack   # on conflict: resolve, git add, gh stack rebase --continue
    gh stack push
    ```
-5. Return to the default branch
+5. Make sure the PR (and its issue) still carry `in_review` (see Step 8)
+6. Return to the default branch
 
 ### Step 0.5. Sync stacks
 
@@ -117,26 +186,33 @@ If `sync` stops on a conflict, resolve it like a rebase conflict, run the projec
 
 ### Step 1. Find implementable issues
 
-```bash
-# By spec label — requires both `ready` and `go`
-gh issue list -R "$ISSUES_REPO" --label "spec:<slug>" --label "ready" --label "go" --state open --json number,title,labels,body
+The goal is **one linear PR stack per spec (per target directory)**, grown layer by layer: all `go` issues of layer N, then all `go` issues of layer N+1, and so on — each new PR goes on top of the current stack top. The `go` label is the only brake: the stack grows as far as `go` allows and stops at the first candidate without it.
 
-# Or all approved issues
-gh issue list -R "$ISSUES_REPO" --label "ready" --label "go" --state open --json number,title,labels,body
+```bash
+# All open issues of the spec (or of the repo when no spec was given)
+gh issue list -R "$ISSUES_REPO" --label "spec:<slug>" --state open --json number,title,labels,body
 ```
 
-If no `ready` + `go` issues exist, check if any `blocked` issues have become unblocked — dependencies merged, or **stackable** (see **Stacking**). For unblocked ones: remove `blocked`, add `ready` (plus `stacked` if stackable). They still need `go` from the user.
+First refresh labels: any `blocked` issue whose dependencies are all **merged/closed or already in the spec's stack** (see **Stacking**) → remove `blocked`, add `ready` (plus `stacked` if any of those dependencies is an unmerged stack layer).
 
-If nothing is implementable, skip to the summary.
+An issue is a **candidate** when it has `ready` + `go`, is not yet implemented (no PR, not in the journal's **Completed**), and every dependency is merged/closed or already in the spec's stack.
+
+If no candidate exists, skip to the summary.
 
 ### Step 2. Pick the next issue
 
-Priority:
-1. Lower layer number first
-2. Prefer issues that unblock the most downstream work
-3. User-specified issue numbers override priority
+Walk the spec's issues in this order and take the first candidate:
+1. Lowest `layer:N` first — finish every `go` issue of layer N before touching N+1
+2. Within a layer, prefer issues that unblock the most downstream work
+3. Tie → lowest issue number
 
-Skip issues already marked as completed in the journal from the coordinator.
+User-specified issue numbers restrict the set but keep this order.
+
+**Stop rule:** the stack stops at the next issue in that order (lowest layer that still has unimplemented issues) when either:
+- it lacks `go`, or
+- it has a **cross-repo / cross-directory dependency whose PR is not merged yet** — the stack waits until that other repo's work has landed, so both sides are merged before anything builds on them
+
+Do not jump over the stopping issue to a higher layer. Issues in the same layer that are candidates and don't depend on it may still be taken. Note the reason in the journal under **Notes** ("stack paused: #N needs `go`" / "stack paused: #N waits for <repo>#M to merge").
 
 Read the full issue body:
 ```bash
@@ -149,7 +225,23 @@ If the issue title has a bracketed prefix like `[subproject]`, use that as the w
 
 ### Step 4. Create a branch
 
-Re-check the issue's `Depends on:` list. If every dependency is closed/merged, branch from the default branch:
+Find the spec's stack in this target directory (journal **Stacks**, or `gh stack view --json`).
+
+**If the spec's stack exists and has unmerged layers and `gh stack` is available — always add on top of its top branch**, whether or not this issue depends on the top layer (siblings and independent issues of the spec go into the same linear stack). Never wait for a merge, never start a second stack for the same spec/directory.
+
+1. If the spec's open PRs are not yet a stack (created as plain PRs), initialize from the bottom one first:
+   ```bash
+   gh stack init <bottom-branch>   # adopts the existing branch as the bottom of a new stack
+   ```
+2. Add the new branch on top:
+   ```bash
+   cd <target-dir>/
+   gh stack checkout <top-pr-number>   # adopts remote stack locally if needed; puts you on the top branch
+   gh stack rebase                     # make sure the stack is current with trunk
+   gh stack add <issue-number>-<short-slug>
+   ```
+
+**If the spec has no stack yet in this directory** (first issue, or everything below already merged), branch from the default branch — this branch becomes the stack's bottom (`gh stack init <branch>` after creating it):
 
 ```bash
 cd <target-dir>/
@@ -159,16 +251,7 @@ git pull origin "$DEFAULT_BRANCH"
 git checkout -b <issue-number>-<short-slug>
 ```
 
-If some dependencies are still open PRs and the issue is stackable, add a layer on top of the stack instead:
-
-```bash
-cd <target-dir>/
-gh stack checkout <top-dep-pr-number>   # adopts remote stack locally if needed; puts you on the top branch
-gh stack rebase                         # make sure the stack is current with trunk
-gh stack add <issue-number>-<short-slug>
-```
-
-If the dependency PR is not yet part of a stack (it was created as a plain PR), turn it into one first: `gh stack init <dep-branch>` (adopts the existing branch), then `gh stack add`.
+**If `gh stack` is not available** and dependencies have open PRs, the issue stays `blocked` until those PRs merge.
 
 ### Step 5. Implement
 
@@ -180,6 +263,8 @@ Follow the issue's scope and acceptance criteria:
 Verify each acceptance criterion using the project's own toolchain:
 - Run the project's test command against relevant files
 - Run the project's format/lint checks
+
+**Style pass (Elixir only):** if the change touches `*.ex` / `*.exs` files, invoke the `as-me` skill (via the Skill tool) on the changed files. It applies the user's personal conventions: `elixir`, `elixir-functions` and `elixir-module` for `*.ex`, and `test-writing` for `*.exs`. Apply its fixes, then re-run the relevant tests and format/lint checks. Skip this pass for non-Elixir changes (e.g. `chat-frontend/` Vue/JS).
 
 ### Step 6. Commit and push
 
@@ -206,7 +291,7 @@ For a stacked branch use `gh stack push` instead of `git push` — it pushes all
 gh stack link <dep-pr-number> <this-branch>   # or: gh stack submit --auto, then gh pr edit to set title/body
 ```
 
-Put `Stacked on #<dep-pr>` in the PR's **Dependencies** section and state that it must merge after that PR.
+Put `Stacked on #<pr-below>` in the PR's **Dependencies** section and state that it must merge after that PR. If the layer below is not one of the issue's real dependencies (sibling or independent issue of the same spec), say so: "stacked for ordering only; real deps: #…".
 
 **Plain branch:**
 
@@ -218,6 +303,9 @@ gh pr create -R "$ISSUES_REPO" \
 <what this PR does, 1-3 bullets>
 
 Closes <ISSUES_REPO>#<issue-number>
+
+## Illustration
+<diagram(s) of what this PR changes — see "PR illustration" below>
 
 ## Acceptance criteria
 - [x] criterion 1
@@ -234,11 +322,38 @@ EOF
 )"
 ```
 
-### Step 8. Update issue labels
+#### PR illustration
+
+Every PR body has an **Illustration** section: it shows the reviewer *what changed*, not the whole system. Build it from the actual diff (`git diff <base>...HEAD`). For a stacked PR, cover only this layer.
+
+Pick the form or forms that fit the change. GitHub renders ` ```mermaid ` blocks in PR bodies:
+
+| Change kind | Illustration |
+|---|---|
+| New/changed flow, call chain, message passing | `mermaid` `sequenceDiagram` or `flowchart`, new steps marked (e.g. `classDef new fill:#d4f8d4`) |
+| State machine / lifecycle / labels | `mermaid` `stateDiagram-v2` with added/removed transitions noted |
+| Data shape (schema, struct, PQ row, message envelope) | Before → After block (fenced `diff` or two-column table of fields) |
+| Module structure / file split / new deps | `mermaid` `flowchart` of modules, new nodes/edges highlighted |
+| API / function signatures / endpoints / events | Table: name · before · after |
+| UI (LiveView, sandbox, frontend) | ASCII mockup of the changed area, before → after |
+
+Rules:
+- Show the **delta**: mark what is new (`+`, green class), changed (`~`) or removed (`-`, strike or red class); add a one-line legend if markers are used.
+- Keep it small: 1–2 diagrams, about 30 lines each at most. Name real modules/functions from the diff, never invented ones.
+- Trivial changes (rename, config tweak, a test-only PR) get one sentence instead: `Illustration: n/a — <why>`.
+- When feedback fixes (Step 0) change the shape of the change, update the section with `gh pr edit <pr> --body-file …`.
+
+### Step 8. Mark ready for review
+
+Once the PR is pushed and all checks/tests pass, mark it — and its issue — `in_review`. Create the label once if it doesn't exist:
 
 ```bash
-gh issue edit <number> -R "$ISSUES_REPO" --remove-label "ready" --add-label "in-progress"
+gh label create in_review -R "$ISSUES_REPO" --color FBCA04 --description "PR ready for owner review" 2>/dev/null || true
+gh pr edit <pr-number> -R "$ISSUES_REPO" --add-label "in_review"
+gh issue edit <number> -R "$ISSUES_REPO" --remove-label "ready" --remove-label "in-progress" --add-label "in_review"
 ```
+
+If checks fail and the PR can't be finished this cycle, label the issue `in-progress` instead (no `in_review` on the PR) and explain in the journal **Notes**.
 
 ### Step 9. Unblock downstream
 
@@ -247,7 +362,7 @@ Check blocked issues whose dependencies are all closed/merged:
 gh issue list -R "$ISSUES_REPO" --label "blocked" --state open --json number,body
 ```
 
-Also check blocked issues whose remaining open dependencies are now stackable (typically: the issue just implemented was their only open dependency).
+Also check blocked issues whose remaining open dependencies are all in the spec's stack now (typically: the issue just implemented was their last open dependency).
 
 For unblocked ones: remove `blocked`, add `ready` (and `stacked` if stackable rather than merged). They still need `go`.
 
@@ -269,6 +384,9 @@ Updated: <timestamp>
 ## Feedback addressed
 - #<num> — <summary of changes>
 
+## Closed
+- #<num> — closed by merged PR #<pr> (into <base>)
+
 ## Unblocked (needs `go`)
 - #<num> — <title>
 
@@ -288,18 +406,27 @@ Include ALL issues from the prior journal (carried forward) plus anything new fr
 
 ## Stacking
 
-Layered issues (`layer:N` depends on `layer:N-1`) don't have to wait for the lower PR to merge: the next layer can be built on top of the unmerged branch as a stacked PR, using the official `gh stack` extension (`github/gh-stack`).
+A spec is implemented as **one linear stack per target directory**, ordered by layer: all layer-N PRs, then layer N+1 on top, and so on, using the official `gh stack` extension (`github/gh-stack`). Nothing waits for a merge; each PR's diff (base = layer below) shows only its own issue.
+
+Example — `#101` (L1), `#102` (L1), `#103` and `#104` (L2, both depend on `#101`), `#105` (L3, depends on `#103`+`#104`), all with `go`:
+
+```
+main ← #101 ← #102 ← #103 ← #104 ← #105
+```
 
 **Availability:** `gh stack --version` succeeds. If the extension is not installed, don't install it — fall back to the classic flow (wait for merge) and add a note to the journal suggesting `gh extension install github/gh-stack`.
 
-**An issue is stackable when all of these hold:**
-- Every dependency is either merged/closed, or has an open PR in the **same repo and same target directory**
-- All open dependency PRs lie on **one** stack, and the top branch of that stack is one of them (adding on top won't drag unrelated changes into the new PR)
-- No open dependency PR has `CHANGES_REQUESTED` review state — don't build on a layer that is about to change shape
+**An issue can join the spec's stack when all of these hold:**
+- Every dependency is merged/closed, or is already a layer of the spec's stack in the **same repo and same target directory**
+- No PR in the stack has `CHANGES_REQUESTED` review state — Step 0 fixes feedback first; until then don't grow a stack that is about to change shape
+- It has `go` (and so does everything the stop rule in Step 2 requires before it)
 
-Not stackable → stays `blocked` until merges make it stackable or fully unblocked. Typical cases:
-- **Fan-out** (`#103` and `#104` both depend on `#101`): the first one picked stacks on `#101`; the sibling waits, because `#101`'s stack top is now `#103`
-- **Fan-in** (`#105` depends on `#103` and `#104` in different stacks): waits until all but one chain is merged
+Fan-out and fan-in inside the spec are fine: siblings simply follow each other in the stack, and an issue with several dependencies comes after all of them.
+
+Stays `blocked` only when:
+- A dependency is in a **different repo or target directory** and not merged yet (stacks can't cross repos) — this also **pauses the whole stack** at that issue (Step 2 stop rule)
+- A dependency lacks `go` and so isn't implemented yet
+- `gh stack` is not available
 
 **Merging** is the user's call. Point them at `gh stack merge` (merges bottom-up, retargeting the rest) — never merge from the fork.
 
@@ -310,7 +437,9 @@ Not stackable → stays `blocked` until merges make it stackable or fully unbloc
 - **One PR per issue. No exceptions.**
 - **One issue per fork.** The fork implements exactly one issue (plus any PR feedback), then returns.
 - **Don't over-implement.** Stick to the issue's scope.
-- **Check before push.** Run the project's format, lint, and test commands.
+- **Every PR illustrates its changes.** It has an Illustration section built from the actual diff (see **PR illustration**).
+- **Check before push.** Run the project's format, lint, and test commands. For Elixir changes, run the `as-me` style pass before them.
 - When addressing PR feedback, create a new commit (never amend). Rebasing upper stack layers via `gh stack rebase` is fine.
 - **Never stack across repos or target directories.** A stack lives in one git repo.
+- **One stack per spec per target directory.** Grow it layer by layer; never start a parallel stack for the same spec.
 - **Never merge PRs.** Stack or not, merging stays with the user.

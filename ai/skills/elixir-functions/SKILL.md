@@ -60,7 +60,7 @@ device
 end
 ```
 
-Hygiene: no pipe starting with a call (`foo(x) |> bar()`), no single-step pipes, no `|> (fn ... end).()`. Name an intermediate when the value is used twice or the pipe passes ~6 steps.
+Hygiene: no pipe starting with a call (`foo(x) |> bar()`), no `|> (fn ... end).()`. Single-step pipes are fine for subject-first readability (`socket |> close_modal()`). Name an intermediate when the value is used twice or the pipe passes ~6 steps.
 
 ### Select
 
