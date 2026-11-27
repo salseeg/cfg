@@ -5,19 +5,37 @@ description: Structure Elixir modules within a configurable line limit (default 
 
 # Elixir Module Structure
 
-Every module should stay under the project's line limit (default: 300 lines, overridable in project CLAUDE.md). `make check` enforces this. When a module grows past that, follow the escalation ladder — try each step in order, stop when you're under the limit.
+Every module should stay under the project's line limit (default: 300 lines, overridable in project CLAUDE.md). `make check` reports offenders via `too_long` (currently a warning, not a failure — still treat it as a must-fix; it also counts `test/` and `.heex` files). When a module grows past the limit, split it — see **Which ladder to use** below.
 
 For function-level structure (30-40 line max, pipe/select/railway shapes), see the **elixir-functions** skill.
 
-## Generic Escalation Ladder
+## Which ladder to use
 
-When any module exceeds the line limit, try these steps in order — stop when you're under the limit:
+1. **Type-specific ladder first.** If the module is one of the types in *Splitting by Module Type* (context, queries, schema, GenServer, LiveView, controller, router), follow that ladder.
+2. **Generic ladder otherwise** — for modules that fit no type, or when the type-specific ladder is exhausted and the module is still over the limit.
+
+In both ladders: try each step in order, stop as soon as you're under the limit.
+
+## No Compressing to Fit
+
+The limit is met by **moving responsibility out**, never by squeezing the same code into fewer lines. Forbidden as a way to get under the limit:
+
+- deleting or shortening `@moduledoc` / `@doc`, or removing comments that explain *why*
+- merging lines, collapsing multi-line pipelines, or bypassing `mix format` layout
+- rewriting readable `do ... end` functions into one-line `, do:` forms
+- inlining well-named private helpers into their callers
+- dropping blank lines between functions or sections
+
+If after splitting a module is still over the limit, take the next ladder step — don't compress the remainder.
+
+## Generic Escalation Ladder
 
 1. **Extract private helper cluster** — find `defp` groups that only call each other, move to a sibling module
 2. **Split by operation type** — separate struct/schema from CRUD/business logic into sibling modules
 3. **Split by lifecycle phase** — give setup/run/teardown their own sub-modules under the parent
-4. **Facade with `defdelegate`** — when a namespace has 3+ modules, add a context entry point
-5. **Behaviour + `__using__`** — when 3+ modules share the same callback skeleton, inject defaults via macro
+4. **Behaviour + `__using__`** — when 3+ modules share the same callback skeleton, inject defaults via macro
+
+A facade is not a ladder step — it doesn't reduce line count. See *When to Add a Facade*.
 
 For module-type-specific strategies, see the next section.
 
@@ -31,7 +49,7 @@ A context is the public API for a domain. Internal structure and escalation:
 
 1. **Queries** — extract query functions to a dedicated `MyContext.Queries` module
 2. **Subcontexts** — group related operations into sub-modules (`MyContext.Registration`, `MyContext.Billing`)
-3. **Facade** — the context module becomes a thin entry point with `defdelegate` and coordination wrappers
+3. **Facade** — the context module becomes a thin entry point with `defdelegate` and coordination wrappers (only if it passes *When to Add a Facade*)
 
 ```elixir
 # Step 1: Accounts context with extracted queries
@@ -43,9 +61,16 @@ A context is the public API for a domain. Internal structure and escalation:
 #   accounts/registration.ex       — signup, confirmation
 #   accounts/authentication.ex     — login, sessions, tokens
 
-# Step 3: facade delegates
+# Step 3: facade — stable API for external callers + coordination
 defdelegate register(attrs), to: Accounts.Registration
 defdelegate authenticate(email, password), to: Accounts.Authentication
+
+def register_and_notify(attrs) do
+  with {:ok, user} <- Registration.register(attrs),
+       :ok <- Notifications.welcome(user) do
+    {:ok, user}
+  end
+end
 ```
 
 ### Queries
@@ -105,7 +130,7 @@ Escalation when it grows:
 
 1. **Logic** — extract business logic to a pure module (no process interaction), GenServer calls it
 2. **State** — extract state struct and transitions to a dedicated module
-3. **Interface** — extract client API to a separate module if many callers need different wrappers
+3. **Split the process** — if still over the limit after Logic and State, the process has too many responsibilities: split it into two GenServers, each keeping its own client API + callbacks (broker pattern, see Anti-Patterns)
 
 ```elixir
 # Step 1: logic extraction
@@ -115,9 +140,9 @@ Escalation when it grows:
 # Step 2: state extraction
 #   my_worker/state.ex  — defstruct, new/1, transition/2, valid?/1
 
-# Step 3: interface extraction
-#   my_worker/api.ex    — start_link, get, put, sync (GenServer.call wrappers)
-#   my_worker.ex        — callbacks only
+# Step 3: process split — each is a full broker (API + callbacks)
+#   my_worker.ex        — start_link, get, put + their callbacks
+#   my_syncer.ex        — start_link, sync + its callbacks
 ```
 
 ### LiveView
@@ -128,7 +153,7 @@ Escalation:
 
 1. **Logic** — extract business logic to helper modules, keep LiveView as a thin coordinator
 2. **Components** — extract markup into LiveComponents and `.heex` files
-3. **Event routing** — extract event handlers to Router modules (see generic Step 3)
+3. **Event routing** — extract event handlers to Router modules (event router pattern, as `MainLive.Index` → `DialogRouter`; see CLAUDE.md)
 
 ```elixir
 # Typical small LiveView layout:
@@ -140,7 +165,9 @@ defp load_data(socket), do: ...
 
 # Step 1: logic out
 #   my_live.ex         — mount, render, handle_event (thin)
-#   my_live/helpers.ex — load_data, process_form, validate_input
+#   my_live/loading.ex    — load_data
+#   my_live/form_state.ex — process_form, validate_input
+#   (name by topic — never `helpers`/`utils`/`manager`, Credo flags them)
 
 # Step 2: components out
 #   my_live.html.heex           — main template
@@ -190,6 +217,15 @@ defmodule MyAppWeb.Api.V1Router do
 end
 ```
 
+## When to Add a Facade
+
+Add a facade (context entry point with `defdelegate` + coordination functions) only when **both** hold:
+
+1. **External callers exist** — code outside the namespace calls into it.
+2. **It earns its keep** — it gives those callers a stable API (sub-modules can move without touching callers) **or** coordinates several sub-modules.
+
+Otherwise skip it.
+
 ## Context Organization
 
 When to create a **new top-level context** vs a **sub-namespace**:
@@ -204,7 +240,7 @@ When to create a **new top-level context** vs a **sub-namespace**:
 
 1. **One topic per module.** Every module is devoted to a single topic — one struct, one concern, one responsibility. If you can't describe the module's purpose in one sentence without "and", it's doing too much.
 
-2. **Reference order: `use`, `require`, `import`, `alias`.** Always in this order at the top of the module, after `@moduledoc`. Aliases stay alphabetical, grouped by namespace.
+2. **Reference order: `use`, `require`, `import`, `alias`.** Always in this order at the top of the module, after `@moduledoc` and `@behaviour` (reported by `Chat.Credo.Check.StrictModuleLayout`; an `alias` may precede a `use` whose arguments reference it). Aliases stay alphabetical, grouped by namespace.
 
    ```elixir
    defmodule Chat.Rooms.RoomMessages do
@@ -250,17 +286,17 @@ When to create a **new top-level context** vs a **sub-namespace**:
    - `Lifecycle` / `Lifecycle.Init` / `Lifecycle.Cleanup` — split by phase
    - `DialogRouter` — split by delegation role
 
-7. **Facade is optional.** Only add a context facade (Step 4) when external callers exist. Internal-only namespaces don't need one — direct calls between siblings are fine.
+7. **Facade is optional.** See *When to Add a Facade*. Internal-only namespaces don't need one — direct calls between siblings are fine.
 
 8. **`@moduledoc` explains the split.** After splitting, each module's `@moduledoc` should name what it owns and reference its siblings, so a reader landing anywhere understands the namespace.
 
-9. **Multi-alias consistency.** Be consistent with multi-alias syntax (`alias Foo.{Bar, Baz}`) vs separate lines within a module. Enforced by `Credo.Check.Consistency.MultiAliasImportRequireUse`.
+9. **Multi-alias consistency.** Use the codebase's dominant style for `alias Foo.{Bar, Baz}` vs one directive per line — the check compares against the whole project, not a single module. Reported by `Credo.Check.Consistency.MultiAliasImportRequireUse` (warning).
 
 10. **Public function arity limit.** Keep public function arity within Credo's default limit. Private functions (`defp`) are exempt (`FunctionArity[ignore_defp: true]`).
 
 ## Anti-Patterns
 
-1. **Namespace trespassing.** Module name must match file path (`CredoNaming.Check.Consistency.ModuleFilename`). Acronyms are handled: GraphQL, LinkedIn, PubSub, HubSpot, PostHog, RingCentral, EMoney, OpenAI, AssemblyAI, GenServer, OAuth, CRM, CRMs, PRs, LLM, E2E. Don't define `MyApp.Rooms.Room` in a file under `my_app/dialogs/`.
+1. **Namespace trespassing.** Module name must match file path (`CredoNaming.Check.Consistency.ModuleFilename`). Acronyms (e.g. `GraphQL` → `graphql.ex`) are configured in the check's `acronyms` list in `.credo.exs` — add new ones there. Don't define `MyApp.Rooms.Room` in a file under `my_app/dialogs/`.
 
 2. **God module with unrelated functions.** If a module has public functions for users AND rooms AND admin, it should be three modules. This is the primary cause of 300-line violations.
 
@@ -270,4 +306,4 @@ When to create a **new top-level context** vs a **sub-namespace**:
 
 5. **`use` without a behaviour.** If there are no callbacks to override, prefer `import` or a regular function call. `__using__` macros that just inject imports make debugging harder — the reader can't see what's in scope.
 
-6. **Pure-delegate facade.** If a facade is nothing but `defdelegate` lines with zero coordination logic, callers can just alias the implementation module directly. A facade earns its existence by providing a stable API or coordinating between sub-modules.
+6. **Facade without a reason.** A facade with no external callers, or one that neither stabilises an API nor coordinates sub-modules, is noise — callers alias the implementation module directly.
