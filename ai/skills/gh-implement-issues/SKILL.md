@@ -58,11 +58,11 @@ Take the fork's summary and overwrite `<scratchpad>/gh-implement-journal.md` wit
 
 ### 4. Loop or stop
 
-If the fork's summary shows work was done (anything new this cycle in **Completed**, **Feedback addressed**, or **Closed** — closing issues can unblock downstream work), loop back to **step 2** — launch a new fork with the updated journal. This continues until a cycle produces no new work.
+If the fork's summary shows work was done (anything new this cycle in **Merged**, **Completed**, **Feedback addressed**, or **Closed** — merging and closing can unblock downstream work), loop back to **step 2** — launch a new fork with the updated journal. This continues until a cycle produces no new work.
 
 Stop when:
 - The fork found nothing implementable (no `ready` + `go` issues, no PR feedback)
-- The fork added nothing new to **Completed**, **Feedback addressed**, or **Closed**
+- The fork added nothing new to **Merged**, **Completed**, **Feedback addressed**, or **Closed**
 
 On stop, go to **step 5**.
 
@@ -92,8 +92,11 @@ Print exactly this shape:
 1. [#<num> — <title>](<url>) — layer:<N> — <unblocks #a, #b | stacked on PR #x>
 2. ...
 
+## Merged this session
+- #<pr> — <title>
+
 ## Notes
-- <anything needing attention: sync conflicts, stuck stacks, stacks paused on cross-repo merges (name the PR to merge), gh-stack missing, ...>
+- <anything needing attention: PRs waiting for CI to merge, merge conflicts, sync conflicts, stuck stacks, stacks paused on cross-repo merges (name the PR to merge), gh-stack missing, ...>
 ```
 
 **PR order:**
@@ -117,6 +120,12 @@ Omit empty sections; if both lists are empty, say so in one line.
 These steps are executed by the fork, not the coordinator. The fork does all heavy work: git, file editing, tests, GitHub API calls. End with a structured summary.
 
 `ISSUES_REPO` below refers to the `OWNER/REPO` passed by the coordinator.
+
+### Step -2. Merge cleared PRs
+
+Before anything else, land what is ready: read `~/.claude/skills/gh-merge-stack/SKILL.md` and follow it. It never waits for CI. It has `disable-model-invocation`, so read the file and follow it; don't call it through the Skill tool. It picks open PRs based on trunk that carry `to_merge` (own) or an approval (others'), merges them one by one, and stops at pending CI. The next cycle picks that PR up.
+
+List merged PRs under **Merged** in the journal. A PR stopped on `CI pending` goes in **Notes** as "merge queued: #N". A PR stopped on a conflict goes in **Notes** as "merge paused: #N conflicts", and that stack doesn't grow this cycle.
 
 ### Step -1. Close issues whose PRs are merged
 
@@ -172,6 +181,21 @@ If there is unaddressed feedback:
    ```
 5. Make sure the PR (and its issue) still carry `in_review` (see Step 8)
 6. Return to the default branch
+
+### Step 0.25. Check CI of earlier PRs
+
+Right after the feedback check, look at CI of the open PRs this workflow created (journal **Completed**, or `in_review` PRs by `@me`). CI is never awaited inside a cycle (Step 8), so this is where failures get caught:
+
+```bash
+gh pr checks <number> -R "$ISSUES_REPO"   # per open PR; skip ones still pending
+```
+
+For each PR with a failed check:
+1. Read the failed job log (`gh run view <run-id> --log-failed`)
+2. Failure unrelated to the PR's diff and plausibly flaky (passes locally) → rerun the failed job (`gh run rerun <run-id> --failed`), note the test as a flaky candidate in the journal — don't wait for the rerun
+3. Otherwise check out the branch (`gh stack checkout <pr>` for a stack layer), fix, commit as a new commit, push (`gh stack rebase --upstack` + `gh stack push` for a stack), and list it under **Feedback addressed** ("CI fix: …")
+
+Pending checks are left alone — the next cycle looks again.
 
 ### Step 0.5. Sync stacks
 
@@ -353,7 +377,7 @@ Rules:
 
 ### Step 8. Mark ready for review
 
-Once the PR is pushed and all checks/tests pass, mark it — and its issue — `in_review`. Create the label once if it doesn't exist:
+Once the PR is pushed and the local checks/tests pass, mark it — and its issue — `in_review`. **Don't wait for CI** on the PR you just created: finish the cycle and note "CI pending" in the journal; the next cycle's Step 0.25 catches failures. Create the label once if it doesn't exist:
 
 ```bash
 gh label create in_review -R "$ISSUES_REPO" --color FBCA04 --description "PR ready for owner review" 2>/dev/null || true
@@ -361,7 +385,7 @@ gh pr edit <pr-number> -R "$ISSUES_REPO" --add-label "in_review"
 gh issue edit <number> -R "$ISSUES_REPO" --remove-label "ready" --remove-label "in-progress" --add-label "in_review"
 ```
 
-If checks fail and the PR can't be finished this cycle, label the issue `in-progress` instead (no `in_review` on the PR) and explain in the journal **Notes**.
+If local checks fail and the PR can't be finished this cycle, label the issue `in-progress` instead (no `in_review` on the PR) and explain in the journal **Notes**.
 
 ### Step 9. Unblock downstream
 
@@ -382,6 +406,9 @@ The fork's final message MUST be a structured summary in this exact format — n
 # Implement Issues — Session Journal
 Repo: <ISSUES_REPO>
 Updated: <timestamp>
+
+## Merged
+- #<pr> — <title> — `<sha8>` into <trunk>
 
 ## Completed
 - #<num> — <title> — PR: <url> — <status: open|merged> — <stacked on #<dep-pr> | base: <default-branch>>
@@ -436,7 +463,7 @@ Stays `blocked` only when:
 - A dependency lacks `go` and so isn't implemented yet
 - `gh stack` is not available
 
-**Merging** is the user's call. Point them at `gh stack merge` (merges bottom-up, retargeting the rest) — never merge from the fork.
+**Merging** is gated by the user: Step -2 merges only PRs labelled `to_merge` (own) or approved (others') with green CI, following `gh-merge-stack` (bottom-up, one `+ <title>` merge commit per PR). The user can also run `/gh-merge-stack <top-pr>` directly.
 
 ---
 
@@ -450,4 +477,4 @@ Stays `blocked` only when:
 - When addressing PR feedback, create a new commit (never amend). Rebasing upper stack layers via `gh stack rebase` is fine.
 - **Never stack across repos or target directories.** A stack lives in one git repo.
 - **One stack per spec per target directory.** Grow it layer by layer; never start a parallel stack for the same spec.
-- **Never merge PRs.** Stack or not, merging stays with the user.
+- **Merge only cleared PRs.** Only via Step -2: `to_merge` label (own) or approval (others'), green required checks, bottom-up. Never `--admin`, never squash, never merge anything else.
