@@ -97,6 +97,11 @@ gh pr checks <n> -R "$REPO" --required    # one look, no --watch
 ```
 
 - Pending → stop with `CI pending`.
+- **`test` skipped on a code PR → don't merge.** CI skips `lint`/`test` on upper stack layers (base ≠ main), and skipped counts as passing. If a retarget raced the rebase push, a PR based on `main` can look green untested. Check the head SHA's check-runs:
+  ```bash
+  gh api "repos/$REPO/commits/$HEAD/check-runs" --jq '.check_runs[] | select(.name=="test") | .conclusion'
+  ```
+  `skipped` and the PR touches anything outside `docs/` → re-trigger CI: `gh pr update-branch <n> --rebase` if `BEHIND`, otherwise `gh pr close <n> && gh pr reopen <n>` (fires `reopened`). Then stop with `CI pending`.
 - Red and plausibly flaky (unrelated to the diff) → `gh run rerun <run-id> --failed`, stop with `CI rerun`.
 - Red otherwise → stop, report `gh run view <run-id> --log-failed | tail -50`.
 
