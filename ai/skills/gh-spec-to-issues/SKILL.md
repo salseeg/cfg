@@ -110,6 +110,15 @@ graph TD
 ```
 ````
 
+**Colors — must be readable in light and dark themes.** GitHub renders Mermaid in the viewer's theme (dark mode turns label text light gray), so a pale fill without a text color becomes unreadable. When highlighting nodes, use only this palette — saturated mid-tone fills with explicit white text — and attach classes inline with `:::` (not `class A,B new` lines, which can create phantom nodes):
+```
+classDef new     fill:#1a7f37,stroke:#116329,color:#ffffff
+classDef changed fill:#9a6700,stroke:#7d4e00,color:#ffffff
+classDef removed fill:#cf222e,stroke:#a40e26,color:#ffffff,stroke-dasharray:4 3
+A[Module]:::new --> B[existing]
+```
+Never set `fill` without `color`; never use pale fills (`#d4f8d4`-like). Alternative that needs no text color: outline only, `stroke:#1a7f37,stroke-width:3px`. Unstyled nodes are fine — the theme handles them.
+
 Keep diagrams compact — they clarify scope, not replace the text description.
 
 ### 5. Present the plan for review

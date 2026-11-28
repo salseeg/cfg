@@ -330,7 +330,7 @@ Pick the form or forms that fit the change. GitHub renders ` ```mermaid ` blocks
 
 | Change kind | Illustration |
 |---|---|
-| New/changed flow, call chain, message passing | `mermaid` `sequenceDiagram` or `flowchart`, new steps marked (e.g. `classDef new fill:#d4f8d4`) |
+| New/changed flow, call chain, message passing | `mermaid` `sequenceDiagram` or `flowchart`, new steps marked with the `new` class (palette below) |
 | State machine / lifecycle / labels | `mermaid` `stateDiagram-v2` with added/removed transitions noted |
 | Data shape (schema, struct, PQ row, message envelope) | Before → After block (fenced `diff` or two-column table of fields) |
 | Module structure / file split / new deps | `mermaid` `flowchart` of modules, new nodes/edges highlighted |
@@ -338,7 +338,15 @@ Pick the form or forms that fit the change. GitHub renders ` ```mermaid ` blocks
 | UI (LiveView, sandbox, frontend) | ASCII mockup of the changed area, before → after |
 
 Rules:
-- Show the **delta**: mark what is new (`+`, green class), changed (`~`) or removed (`-`, strike or red class); add a one-line legend if markers are used.
+- Show the **delta**: mark what is new (`+`, `new` class), changed (`~`, `changed` class) or removed (`-`, `removed` class); add a one-line legend if markers are used.
+- **Readable in light and dark themes.** GitHub renders Mermaid in the viewer's theme (dark mode turns label text light gray), so a pale fill without a text color becomes unreadable. Use only this palette — saturated mid-tone fills with explicit white text — and attach classes inline with `:::` (not `class A,B new` lines, which can create phantom nodes):
+  ```
+  classDef new     fill:#1a7f37,stroke:#116329,color:#ffffff
+  classDef changed fill:#9a6700,stroke:#7d4e00,color:#ffffff
+  classDef removed fill:#cf222e,stroke:#a40e26,color:#ffffff,stroke-dasharray:4 3
+  A[Module.fun]:::new --> B[Other]
+  ```
+  Never set `fill` without `color`; never use pale fills (`#d4f8d4`-like). Alternative that needs no text color: outline only, `stroke:#1a7f37,stroke-width:3px`.
 - Keep it small: 1–2 diagrams, about 30 lines each at most. Name real modules/functions from the diff, never invented ones.
 - Trivial changes (rename, config tweak, a test-only PR) get one sentence instead: `Illustration: n/a — <why>`.
 - When feedback fixes (Step 0) change the shape of the change, update the section with `gh pr edit <pr> --body-file …`.
