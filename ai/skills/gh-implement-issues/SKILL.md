@@ -5,402 +5,164 @@ allowed-tools: Bash, Read, Write, Edit, Agent, AskUserQuestion, WebFetch, Skill
 
 # Implement Issues
 
-Pick up unblocked issues from a spec's dependency tree and implement them, creating one PR per issue. Uses a fork to keep the main context lean — all heavy implementation work happens in the fork, and only a summary returns.
+Pick up unblocked issues from a spec's dependency tree and implement them, creating one PR per issue. All bookkeeping (merging, closing, labels, feedback/CI detection, picking the next issue, pushing, PR creation) is done by scripts. The LLM only fixes feedback, implements code and writes PR text.
 
-## Input
+## Scripts
 
-The user may provide:
-- A spec label (e.g., `spec:vouch-expiry`) — find all issues with that label
-- Specific issue numbers (e.g., `#101, #103`)
-- Nothing — find all `ready` + `go` issues in the current project's GitHub repo
+`S=~/.claude/skills/gh-implement-issues/scripts`. Python stdlib + `gh`. Run them from the target git dir (or any dir of the monorepo for `state.py`).
 
-## Repo detection
+| Script | Does | Output |
+|---|---|---|
+| `$S/merge.py [--json] [--dry-run] [PR\|branch]` | Merges cleared PRs bottom-up (`to_merge` own / approved others', green required CI, async merge API, `+ <title>` merge commit). Stops at pending CI, conflict, failure. Never waits, never touches the working copy. | Markdown table, or JSON `{merged, rows, next_not_cleared}` |
+| `$S/state.py [--spec S] [--issues 1,2] [--apply] [--no-logs]` | Closes issues whose PR merged into a landed base. Unblocks `blocked` → `ready` (+`stacked`). Finds PRs with new feedback (reviews, unresolved threads, conversation comments newer than the last commit), failed CI (with log tail), conflicts. Maps stacks. Picks the next issue (layer order, stop rule, cross-dir waits, CHANGES_REQUESTED freeze). | JSON: `fork_needed`, `next` (number, body, dir, branch, base, stack_top_pr, …), `prs[]` with `feedback`/`ci_failed`, `stacks`, `notes`, `actions` |
+| `$S/state.py --report [--feedback-prs 1,2] [--merged 3,4]` | Step 5 review report | Markdown |
+| `$S/finish.py <issue> --body-file F [--repo R]` | Runs the project check, pushes (`gh stack push` or `git push -u`), creates the PR with the right `--base`, `gh stack link`, adds `in_review` labels, runs `state.py --apply` to unblock downstream. On failure labels the issue `in-progress`. | JSON `{ok, pr, url, base, stacked, …}` |
 
-Derive the GitHub `OWNER/REPO` from the current working directory's git remote:
+Without `--apply` `state.py` is read-only (labels/closes listed under `actions`).
 
-```bash
-gh repo view --json nameWithOwner --jq '.nameWithOwner'
+**Project config** (optional) `<git toplevel>/.claude/gh-implement.json`:
+```json
+{ "check": "<format/lint command finish.py runs before pushing>",
+  "post_session": "<command the coordinator runs once at the end, in the background>" }
 ```
 
-If the project is a monorepo with multiple sub-directories that have their own git remotes, detect each sub-repo the same way from within its directory. Issues are tracked in whichever repo they belong to — the issue URL or `gh issue view` output includes the repo.
-
-Store the detected `OWNER/REPO` as `ISSUES_REPO` — this is used in all `gh` commands below.
+`ISSUES_REPO` is the cwd's git origin (`state.py` prints it as `issues_repo`); pass `--repo` when the cwd isn't in that repo.
 
 ## Procedure (Coordinator)
 
-The coordinator runs in the main context. It is lightweight — no file reads, no test runs, no git operations beyond what's listed here.
+The coordinator runs in the main context and stays lightweight: it runs scripts, reads their small summaries and launches forks. Let `SP=<scratchpad>`.
 
 ### 1. Load session journal
 
-Check the scratchpad directory for a journal from a prior run:
+Read `$SP/gh-implement-journal.md` if it exists (latest run's summary).
 
-```
-<scratchpad>/gh-implement-journal.md
-```
-
-If it exists, read it. It contains a summary from the previous run (issues implemented, PRs created, issues unblocked). This is the fork's starting context.
-
-### 2. Fork the implementation work
-
-Launch a single fork (`subagent_type: "fork"`) with a directive to execute one implementation cycle. The fork inherits full context including these instructions.
-
-The fork directive must include:
-- The detected `ISSUES_REPO`
-- The journal content (quote it verbatim if it exists, or say "No prior journal — fresh start")
-- The user's input (spec label, issue numbers, or "find all ready+go issues")
-- The instruction: **"Execute one implementation cycle per the Fork Instructions below. End with the journal summary in the exact format specified."**
-
-Wait for the fork to complete.
-
-### 3. Write journal
-
-Take the fork's summary and overwrite `<scratchpad>/gh-implement-journal.md` with it. Always overwrite, never append — the journal holds only the latest run's state.
-
-### 4. Loop or stop
-
-If the fork's summary shows work was done (anything new this cycle in **Merged**, **Completed**, **Feedback addressed**, or **Closed** — merging and closing can unblock downstream work), loop back to **step 2** — launch a new fork with the updated journal. This continues until a cycle produces no new work.
-
-Stop when:
-- The fork found nothing implementable (no `ready` + `go` issues, no PR feedback)
-- The fork added nothing new to **Merged**, **Completed**, **Feedback addressed**, or **Closed**
-
-On stop, go to **step 5**.
-
-### 5. Final review report
-
-After the last cycle, gather fresh state (read-only `gh` calls only) and print a review report for the user. This replaces dumping the raw journal.
+### 2. Merge and gather state
 
 ```bash
-gh pr list -R "$ISSUES_REPO" --author "@me" --state open \
-  --json number,title,url,headRefName,baseRefName,labels,reviewDecision,isDraft,updatedAt
-gh issue list -R "$ISSUES_REPO" --label "ready" --state open \
-  --json number,title,url,labels,body
+for d in <git dirs holding PRs, dependency order: toolbox → chat → platform>; do (cd $d && $S/merge.py --json); done
+$S/state.py --apply <--spec S | --issues …> > $SP/gh-state.json
+jq '{fork_needed, next: (.next | if . then {number,title,base} else null end), prs_with_feedback, prs_ci_failed, prs_conflicting, closed, actions, notes}' $SP/gh-state.json
 ```
 
-Filter issues to those **without** `go`. Use the journal to note which PRs got feedback fixes this session.
+Record merged PRs (from `merge.py`) and closed issues (from `state.py`) in the journal.
 
-Print exactly this shape:
+If `fork_needed` is false → go to **step 5**.
 
-```markdown
-# Review report — <ISSUES_REPO>
+### 3. Fork one cycle
 
-## PRs to review (in this order)
-1. [#<pr> — <title>](<url>) — closes #<issue> — <base: main | stacked on #<pr-below>> — <new | feedback addressed | CHANGES_REQUESTED still pending>
-2. ...
+Launch a single fork (`subagent_type: "fork"`). The directive must include:
+- `ISSUES_REPO`
+- The journal content verbatim (or "No prior journal — fresh start")
+- The state file path `$SP/gh-state.json`
+- **"Execute one implementation cycle per the Fork Instructions below. End with the journal summary in the exact format specified."**
 
-## Issues awaiting `go` (in this order)
-1. [#<num> — <title>](<url>) — layer:<N> — <unblocks #a, #b | stacked on PR #x>
-2. ...
+### 4. Write journal, loop
 
-## Merged this session
-- #<pr> — <title>
+Overwrite `$SP/gh-implement-journal.md` with the fork's summary (add merged/closed from step 2). Then back to **step 2**.
 
-## Notes
-- <anything needing attention: PRs waiting for CI to merge, merge conflicts, sync conflicts, stuck stacks, stacks paused on cross-repo merges (name the PR to merge), gh-stack missing, ...>
+Stop (→ step 5) when `fork_needed` is false, or when the fork added nothing new to **Completed** / **Feedback addressed** (nothing it can do — e.g. a conflict or CI failure it couldn't fix); don't relaunch a fork on the same unchanged state.
+
+### 5. Final report
+
+```bash
+$S/state.py --report --no-logs --feedback-prs <PRs fixed this session> --merged <PRs merged this session>
 ```
 
-**PR order:**
-1. PRs with addressed feedback first (reviewer already has context)
-2. Then by stack: bottom layer before the layers above it (merge order is bottom-up)
-3. Then lower `layer:N` of the linked issue first
-4. Then the PR whose issue unblocks the most downstream issues
-5. Tie → oldest first
-
-**Issue order** (lacking `go`):
-1. Lower `layer:N` first
-2. Issues that would unblock the most downstream work
-3. Issues whose dependency PR is high in the PR review list (so they can be stacked right away)
-
-Omit empty sections; if both lists are empty, say so in one line.
+Print its output as is. Then, for each target dir whose config has `post_session`, run it once in the background (`run_in_background: true`) — e.g. the graphify update.
 
 ---
 
 ## Fork Instructions
 
-These steps are executed by the fork, not the coordinator. The fork does all heavy work: git, file editing, tests, GitHub API calls. End with a structured summary.
+Executed by the fork. Read `$SP/gh-state.json` (path from the directive) — it already holds everything discovered; don't re-query issues, labels, PR lists, review comments or CI logs that it contains. Don't run `graphify update` (the coordinator does it once at the end); `graphify query` for orientation is fine.
 
-`ISSUES_REPO` below refers to the `OWNER/REPO` passed by the coordinator.
+### A. Fix PR feedback (`prs_with_feedback`)
 
-### Step -2. Merge cleared PRs
+For each PR in `prs[]` whose `feedback` is non-empty (items: `review` body, `thread` with path/line/comments, `conversation` comment):
 
-Before anything else, land what is ready: read `~/.claude/skills/gh-merge-stack/SKILL.md` and follow it. It never waits for CI. It has `disable-model-invocation`, so read the file and follow it; don't call it through the Skill tool. It picks open PRs based on trunk that carry `to_merge` (own) or an approval (others'), merges them one by one, and stops at pending CI. The next cycle picks that PR up.
+1. Check out the branch (`gh stack checkout <pr>` for a stack layer, else `git checkout <head> && git pull`)
+2. Fix each point. Elixir files touched → **style pass** (see C.3). Run the project's format/lint/test commands.
+3. New commit (never amend), push. Stack: `gh stack rebase --upstack` (on conflict: resolve, `git add`, `gh stack rebase --continue`), `gh stack push`.
+4. If the shape of the change moved, refresh the PR's **Illustration** (`gh pr edit <pr> --body-file …`).
+5. Return to the default branch.
 
-List merged PRs under **Merged** in the journal. A PR stopped on `CI pending` goes in **Notes** as "merge queued: #N". A PR stopped on a conflict goes in **Notes** as "merge paused: #N conflicts", and that stack doesn't grow this cycle.
+### B. Fix CI failures and conflicts
 
-### Step -1. Close issues whose PRs are merged
+- `prs_ci_failed`: each failed check has `log_tail`. Unrelated to the diff and plausibly flaky (passes locally) → `gh run rerun <run_id> --failed`, note it as a flaky candidate. Otherwise check out, fix, new commit, push (stack: `gh stack rebase --upstack` + `gh stack push`) → **Feedback addressed** ("CI fix: …").
+- `prs_conflicting`: check the working tree is clean first (never stash the user's changes — if dirty, stop and report). Then rebase the stack layer by layer with `git rebase --onto`, bottom-up, so each layer replays only its own commits:
+  ```bash
+  git fetch origin
+  # bottom layer: onto trunk, keeping only the PR's own N commits
+  N=$(gh pr view <bottom-pr> --json commits --jq '.commits | length')
+  git rebase --onto origin/<trunk> "<bottom-branch>~$N" <bottom-branch>
+  # each upper layer, in order: onto the freshly rebased layer below, same N-commit cut
+  N=$(gh pr view <upper-pr> --json commits --jq '.commits | length')
+  git rebase --onto <lower-branch> "<upper-branch>~$N" <upper-branch>
+  ```
+  Don't use `gh stack sync` / `gh stack rebase` here: once lower layers were merged into trunk under different SHAs (merge commits), they replay those already-landed commits and hit spurious conflicts (e.g. in `.too_long_baseline`). On a real conflict: resolve, `git add`, `git rebase --continue`; generated files (`.too_long_baseline`) are regenerated (`mix too_long --update`), never hand-merged. Run tests on the top layer (it contains all of them), then `gh stack push` (force-with-lease, atomic) or `git push --force-with-lease` for a plain branch → note it under **Feedback addressed** ("conflict fix: …").
 
-PRs into a non-default base (e.g. a long-lived feature branch) don't auto-close issues via `Closes #N`, so do it here — before checking PR feedback.
+### C. Implement `next`
 
-```bash
-# Open issues this workflow touched
-gh issue list -R "$ISSUES_REPO" --state open --label "in-progress" --json number,title
-gh issue list -R "$ISSUES_REPO" --state open --label "in_review"   --json number,title
-# Recently merged PRs
-gh pr list -R "$ISSUES_REPO" --state merged --limit 100 \
-  --json number,url,headRefName,baseRefName,body,mergedAt
-```
+If `next` is null, skip to the summary. Otherwise `next` has `number`, `title`, `body`, `dir`, `branch`, `base`, `stack_top_pr`, `stacked_for_ordering_only`, `deps`.
 
-Match each open issue to a merged PR by any of: the journal's **Completed** entry, branch name `^<issue>-`, or `Closes …#<issue>` in the PR body.
+1. **Branch** (in `next.dir`):
+   - `stack_top_pr` set → `gh stack checkout <stack_top_pr>`, `gh stack rebase`, `gh stack add <next.branch>`. If the spec's open PRs aren't a tracked stack yet, `gh stack init <bottom-branch>` first.
+   - Otherwise → `git checkout <trunk> && git pull origin <trunk> && git checkout -b <next.branch>`, then `gh stack init <next.branch>` (it becomes the stack bottom).
+   - `gh_stack` false in state and deps have open PRs → don't implement; state.py already treats it as blocked.
+2. **Implement** the issue's scope and acceptance criteria. Read the dir's `CLAUDE.md` / `STYLE.md`. Follow file-length limits. Don't over-implement.
+3. **Style pass (Elixir only):** changed `*.ex` / `*.exs` → invoke the `as-me` skill on them, apply its fixes. A fork has no Agent tool, so `as-me` runs in its **inline mode** (reads the style skills, processes the files one by one) — follow that, don't approximate the rules from memory. Skip for non-Elixir changes.
+4. **Verify:** run the relevant tests and format/lint for each acceptance criterion.
+5. **Commit** specific files: message `<descriptive>` + blank line + `Closes #<number>`.
+6. **PR body** → write `$SP/pr-<number>.md` (no footer, `finish.py` adds it and the `Closes` line if missing):
+   ```markdown
+   ## Summary
+   <1-3 bullets>
 
-Close the issue only when the PR merged into a branch that is **not** the head of another open PR (i.e. the default branch or a long-lived base). A stacked PR merged into the layer below it hasn't landed yet — leave that issue open.
+   Closes <ISSUES_REPO>#<number>
 
-```bash
-gh issue close <num> -R "$ISSUES_REPO" -c "Closed by merged PR #<pr> (into \`<base>\`)."
-gh issue edit <num> -R "$ISSUES_REPO" --remove-label "in-progress" --remove-label "in_review"
-```
+   ## Illustration
+   <see PR illustration>
 
-List closed issues in the journal under **Closed**.
+   ## Acceptance criteria
+   - [x] …
 
-### Step 0. Check for PR feedback
+   ## Dependencies
+   <none | Stacked on #<stack_top_pr> — must merge after it. If stacked_for_ordering_only: "stacked for ordering only; real deps: <deps>">
 
-Before picking up new work, check open PRs by the current user for unaddressed review feedback:
-
-```bash
-gh pr list -R "$ISSUES_REPO" --author "@me" --state open --json number,title,headRefName,url
-```
-
-If the project spans multiple repos (monorepo with sub-repos that have different remotes), check each.
-
-For each open PR, check if there are review comments newer than the last commit:
-
-```bash
-LAST_COMMIT_DATE=$(gh pr view <number> -R "$ISSUES_REPO" --json commits --jq '.commits[-1].committedDate')
-gh api "repos/$ISSUES_REPO/pulls/<number>/comments" --jq "[.[] | select(.updated_at > \"$LAST_COMMIT_DATE\")] | length"
-gh api "repos/$ISSUES_REPO/pulls/<number>/reviews" --jq "[.[] | select(.submitted_at > \"$LAST_COMMIT_DATE\" and .state != \"APPROVED\" and .state != \"PENDING\")] | length"
-```
-
-If there is unaddressed feedback:
-
-1. Switch to that branch, pull latest (for a stacked PR: `gh stack checkout <pr-number>`)
-2. Read the feedback (inline comments + review body)
-3. Fix each point. If the fixes touch `*.ex` / `*.exs` files, run the **style pass** (`as-me` skill on the changed files; see Step 5). Run the project's lint/format/test commands.
-4. Commit as a new commit (never amend), push. If the fix changes the shape of the change, refresh the PR's **Illustration** section. If the branch is part of a stack, propagate the fix to the layers above:
-   ```bash
-   gh stack rebase --upstack   # on conflict: resolve, git add, gh stack rebase --continue
-   gh stack push
+   ## Test plan
+   - [ ] …
    ```
-5. Make sure the PR (and its issue) still carry `in_review` (see Step 8)
-6. Return to the default branch
-
-### Step 0.25. Check CI of earlier PRs
-
-Right after the feedback check, look at CI of the open PRs this workflow created (journal **Completed**, or `in_review` PRs by `@me`). CI is never awaited inside a cycle (Step 8), so this is where failures get caught:
-
-```bash
-gh pr checks <number> -R "$ISSUES_REPO"   # per open PR; skip ones still pending
-```
-
-For each PR with a failed check:
-1. Read the failed job log (`gh run view <run-id> --log-failed`)
-2. Failure unrelated to the PR's diff and plausibly flaky (passes locally) → rerun the failed job (`gh run rerun <run-id> --failed`), note the test as a flaky candidate in the journal — don't wait for the rerun
-3. Otherwise check out the branch (`gh stack checkout <pr>` for a stack layer), fix, commit as a new commit, push (`gh stack rebase --upstack` + `gh stack push` for a stack), and list it under **Feedback addressed** ("CI fix: …")
-
-Pending checks are left alone — the next cycle looks again.
-
-### Step 0.5. Sync stacks
-
-If `gh stack` is available (see **Stacking** below), bring local stacks up to date with merges that happened since the last run:
-
-```bash
-gh stack view --json            # list tracked stacks; repeat per stack via gh stack checkout
-gh stack sync --prune           # fetch, rebase onto trunk, retarget PRs whose base merged, drop merged branches
-```
-
-If `sync` stops on a conflict, resolve it like a rebase conflict, run the project's tests, and note it in the journal.
-
-### Step 1. Find implementable issues
-
-The goal is **one linear PR stack per spec (per target directory)**, grown layer by layer: all `go` issues of layer N, then all `go` issues of layer N+1, and so on — each new PR goes on top of the current stack top. The `go` label is the only brake: the stack grows as far as `go` allows and stops at the first candidate without it.
-
-```bash
-# All open issues of the spec (or of the repo when no spec was given)
-gh issue list -R "$ISSUES_REPO" --label "spec:<slug>" --state open --json number,title,labels,body
-```
-
-First refresh labels: any `blocked` issue whose dependencies are all **merged/closed or already in the spec's stack** (see **Stacking**) → remove `blocked`, add `ready` (plus `stacked` if any of those dependencies is an unmerged stack layer).
-
-An issue is a **candidate** when it has `ready` + `go`, is not yet implemented (no PR, not in the journal's **Completed**), and every dependency is merged/closed or already in the spec's stack.
-
-If no candidate exists, skip to the summary.
-
-### Step 2. Pick the next issue
-
-Walk the spec's issues in this order and take the first candidate:
-1. Lowest `layer:N` first — finish every `go` issue of layer N before touching N+1
-2. Within a layer, prefer issues that unblock the most downstream work
-3. Tie → lowest issue number
-
-User-specified issue numbers restrict the set but keep this order.
-
-**Stop rule:** the stack stops at the next issue in that order (lowest layer that still has unimplemented issues) when either:
-- it lacks `go`, or
-- it has a **cross-repo / cross-directory dependency whose PR is not merged yet** — the stack waits until that other repo's work has landed, so both sides are merged before anything builds on them
-
-Do not jump over the stopping issue to a higher layer. Issues in the same layer that are candidates and don't depend on it may still be taken. Note the reason in the journal under **Notes** ("stack paused: #N needs `go`" / "stack paused: #N waits for <repo>#M to merge").
-
-Read the full issue body:
-```bash
-gh issue view <number> -R "$ISSUES_REPO"
-```
-
-### Step 3. Determine target directory
-
-If the issue title has a bracketed prefix like `[subproject]`, use that as the working directory. Otherwise, use the repo root. Verify the directory exists and has a git remote before proceeding.
-
-### Step 4. Create a branch
-
-Find the spec's stack in this target directory (journal **Stacks**, or `gh stack view --json`).
-
-**If the spec's stack exists and has unmerged layers and `gh stack` is available — always add on top of its top branch**, whether or not this issue depends on the top layer (siblings and independent issues of the spec go into the same linear stack). Never wait for a merge, never start a second stack for the same spec/directory.
-
-1. If the spec's open PRs are not yet a stack (created as plain PRs), initialize from the bottom one first:
-   ```bash
-   gh stack init <bottom-branch>   # adopts the existing branch as the bottom of a new stack
-   ```
-2. Add the new branch on top:
-   ```bash
-   cd <target-dir>/
-   gh stack checkout <top-pr-number>   # adopts remote stack locally if needed; puts you on the top branch
-   gh stack rebase                     # make sure the stack is current with trunk
-   gh stack add <issue-number>-<short-slug>
-   ```
-
-**If the spec has no stack yet in this directory** (first issue, or everything below already merged), branch from the default branch — this branch becomes the stack's bottom (`gh stack init <branch>` after creating it):
-
-```bash
-cd <target-dir>/
-DEFAULT_BRANCH=$(gh repo view -R "$ISSUES_REPO" --json defaultBranchRef --jq '.defaultBranchRef.name')
-git checkout "$DEFAULT_BRANCH"
-git pull origin "$DEFAULT_BRANCH"
-git checkout -b <issue-number>-<short-slug>
-```
-
-**If `gh stack` is not available** and dependencies have open PRs, the issue stays `blocked` until those PRs merge.
-
-### Step 5. Implement
-
-Follow the issue's scope and acceptance criteria:
-- Read the relevant `CLAUDE.md` and `STYLE.md` for the target directory if they exist
-- If `graphify-out/graph.json` exists, run `graphify query` before exploring unfamiliar code
-- Follow any file-length limits or style rules defined in project instructions
-
-Verify each acceptance criterion using the project's own toolchain:
-- Run the project's test command against relevant files
-- Run the project's format/lint checks
-
-**Style pass (Elixir only):** if the change touches `*.ex` / `*.exs` files, invoke the `as-me` skill (via the Skill tool) on the changed files. It applies the user's personal conventions: `elixir`, `elixir-functions` and `elixir-module` for `*.ex`, and `test-writing` for `*.exs`. Apply its fixes, then re-run the relevant tests and format/lint checks. Skip this pass for non-Elixir changes (e.g. `chat-frontend/` Vue/JS).
-
-### Step 6. Commit and push
-
-```bash
-# Run project-specific checks (format, lint, tests) before committing
-git add <specific-files>
-git commit -m "$(cat <<'EOF'
-<descriptive message>
-
-Closes #<issue-number>
-
-EOF
-)"
-git push -u origin <branch-name>
-```
-
-For a stacked branch use `gh stack push` instead of `git push` — it pushes all layers atomically.
-
-### Step 7. Create PR
-
-**Stacked branch:** create the PR with the regular `gh pr create` below, but pass `--base <branch-of-layer-below>` so reviewers see only this layer's diff. Then link it into the stack:
-
-```bash
-gh stack link <dep-pr-number> <this-branch>   # or: gh stack submit --auto, then gh pr edit to set title/body
-```
-
-Put `Stacked on #<pr-below>` in the PR's **Dependencies** section and state that it must merge after that PR. If the layer below is not one of the issue's real dependencies (sibling or independent issue of the same spec), say so: "stacked for ordering only; real deps: #…".
-
-**Plain branch:**
-
-```bash
-gh pr create -R "$ISSUES_REPO" \
-  --title "<issue title>" \
-  --body "$(cat <<'EOF'
-## Summary
-<what this PR does, 1-3 bullets>
-
-Closes <ISSUES_REPO>#<issue-number>
-
-## Illustration
-<diagram(s) of what this PR changes — see "PR illustration" below>
-
-## Acceptance criteria
-- [x] criterion 1
-- [x] criterion 2
-
-## Dependencies
-<which PRs must merge before this one, if any>
-
-## Test plan
-- [ ] <how to verify>
-
-🤖 Generated with [Claude Code](https://claude.com/claude-code)
-EOF
-)"
-```
+7. **Finish:** `cd <next.dir> && $S/finish.py <number> --body-file $SP/pr-<number>.md --repo <ISSUES_REPO>`. It pushes, creates the PR, links the stack, labels `in_review` and unblocks downstream. CI is not awaited. If it exits 1, read the error, fix (new commit) and re-run it; if it can't be fixed this cycle, leave the issue `in-progress` (finish.py set it) and explain in **Notes**.
 
 #### PR illustration
 
-Every PR body has an **Illustration** section: it shows the reviewer *what changed*, not the whole system. Build it from the actual diff (`git diff <base>...HEAD`). For a stacked PR, cover only this layer.
-
-Pick the form or forms that fit the change. GitHub renders ` ```mermaid ` blocks in PR bodies:
+Every PR body has an **Illustration** section showing *what changed* (not the whole system), built from `git diff <base>...HEAD` — for a stacked PR only this layer. GitHub renders ` ```mermaid ` blocks.
 
 | Change kind | Illustration |
 |---|---|
-| New/changed flow, call chain, message passing | `mermaid` `sequenceDiagram` or `flowchart`, new steps marked with the `new` class (palette below) |
-| State machine / lifecycle / labels | `mermaid` `stateDiagram-v2` with added/removed transitions noted |
-| Data shape (schema, struct, PQ row, message envelope) | Before → After block (fenced `diff` or two-column table of fields) |
-| Module structure / file split / new deps | `mermaid` `flowchart` of modules, new nodes/edges highlighted |
-| API / function signatures / endpoints / events | Table: name · before · after |
-| UI (LiveView, sandbox, frontend) | ASCII mockup of the changed area, before → after |
+| New/changed flow, call chain, message passing | `sequenceDiagram` or `flowchart`, new steps with class `new` |
+| State machine / lifecycle / labels | `stateDiagram-v2`, added/removed transitions noted |
+| Data shape (schema, struct, PQ row, envelope) | Before → After (fenced `diff` or field table) |
+| Module structure / file split / new deps | `flowchart` of modules, new nodes/edges highlighted |
+| API / signatures / endpoints / events | Table: name · before · after |
+| UI (LiveView, sandbox, frontend) | ASCII mockup, before → after |
 
 Rules:
-- Show the **delta**: mark what is new (`+`, `new` class), changed (`~`, `changed` class) or removed (`-`, `removed` class); add a one-line legend if markers are used.
-- **Readable in light and dark themes.** GitHub renders Mermaid in the viewer's theme (dark mode turns label text light gray), so a pale fill without a text color becomes unreadable. Use only this palette — saturated mid-tone fills with explicit white text — and attach classes inline with `:::` (not `class A,B new` lines, which can create phantom nodes):
+- Show the **delta**: new (`+`, `new`), changed (`~`, `changed`), removed (`-`, `removed`); one-line legend if markers are used.
+- **Readable in light and dark themes** — only this palette, classes attached inline with `:::` (never `class A,B new` lines):
   ```
   classDef new     fill:#1a7f37,stroke:#116329,color:#ffffff
   classDef changed fill:#9a6700,stroke:#7d4e00,color:#ffffff
   classDef removed fill:#cf222e,stroke:#a40e26,color:#ffffff,stroke-dasharray:4 3
   A[Module.fun]:::new --> B[Other]
   ```
-  Never set `fill` without `color`; never use pale fills (`#d4f8d4`-like). Alternative that needs no text color: outline only, `stroke:#1a7f37,stroke-width:3px`.
-- Keep it small: 1–2 diagrams, about 30 lines each at most. Name real modules/functions from the diff, never invented ones.
-- Trivial changes (rename, config tweak, a test-only PR) get one sentence instead: `Illustration: n/a — <why>`.
-- When feedback fixes (Step 0) change the shape of the change, update the section with `gh pr edit <pr> --body-file …`.
-
-### Step 8. Mark ready for review
-
-Once the PR is pushed and the local checks/tests pass, mark it — and its issue — `in_review`. **Don't wait for CI** on the PR you just created: finish the cycle and note "CI pending" in the journal; the next cycle's Step 0.25 catches failures. Create the label once if it doesn't exist:
-
-```bash
-gh label create in_review -R "$ISSUES_REPO" --color FBCA04 --description "PR ready for owner review" 2>/dev/null || true
-gh pr edit <pr-number> -R "$ISSUES_REPO" --add-label "in_review"
-gh issue edit <number> -R "$ISSUES_REPO" --remove-label "ready" --remove-label "in-progress" --add-label "in_review"
-```
-
-If local checks fail and the PR can't be finished this cycle, label the issue `in-progress` instead (no `in_review` on the PR) and explain in the journal **Notes**.
-
-### Step 9. Unblock downstream
-
-Check blocked issues whose dependencies are all closed/merged:
-```bash
-gh issue list -R "$ISSUES_REPO" --label "blocked" --state open --json number,body
-```
-
-Also check blocked issues whose remaining open dependencies are all in the spec's stack now (typically: the issue just implemented was their last open dependency).
-
-For unblocked ones: remove `blocked`, add `ready` (and `stacked` if stackable rather than merged). They still need `go`.
+  Never `fill` without `color`, never pale fills. Alternative: outline only, `stroke:#1a7f37,stroke-width:3px`.
+- 1–2 diagrams, ≤ ~30 lines each; real module/function names from the diff.
+- Trivial changes (rename, config, test-only): `Illustration: n/a — <why>`.
 
 ### Fork output
 
-The fork's final message MUST be a structured summary in this exact format — nothing else:
+The fork's final message MUST be exactly this structured summary:
 
 ```markdown
 # Implement Issues — Session Journal
@@ -435,46 +197,26 @@ Updated: <timestamp>
 <anything unusual, decisions made, gotchas encountered>
 ```
 
-Include ALL issues from the prior journal (carried forward) plus anything new from this cycle. Omit empty sections.
+Carry forward ALL entries from the prior journal plus this cycle's. Omit empty sections. `Merged`/`Closed`/`Unblocked`/`Stacks`/`Notes` come from the state file and `finish.py` output.
 
 ---
 
 ## Stacking
 
-A spec is implemented as **one linear stack per target directory**, ordered by layer: all layer-N PRs, then layer N+1 on top, and so on, using the official `gh stack` extension (`github/gh-stack`). Nothing waits for a merge; each PR's diff (base = layer below) shows only its own issue.
+One linear stack per spec per target directory, ordered by layer, via the `gh stack` extension (`github/gh-stack`). Nothing waits for a merge; each PR's base is the layer below, so its diff shows only its own issue. `state.py` encodes the rules; for reference:
 
-Example — `#101` (L1), `#102` (L1), `#103` and `#104` (L2, both depend on `#101`), `#105` (L3, depends on `#103`+`#104`), all with `go`:
-
-```
-main ← #101 ← #102 ← #103 ← #104 ← #105
-```
-
-**Availability:** `gh stack --version` succeeds. If the extension is not installed, don't install it — fall back to the classic flow (wait for merge) and add a note to the journal suggesting `gh extension install github/gh-stack`.
-
-**An issue can join the spec's stack when all of these hold:**
-- Every dependency is merged/closed, or is already a layer of the spec's stack in the **same repo and same target directory**
-- No PR in the stack has `CHANGES_REQUESTED` review state — Step 0 fixes feedback first; until then don't grow a stack that is about to change shape
-- It has `go` (and so does everything the stop rule in Step 2 requires before it)
-
-Fan-out and fan-in inside the spec are fine: siblings simply follow each other in the stack, and an issue with several dependencies comes after all of them.
-
-Stays `blocked` only when:
-- A dependency is in a **different repo or target directory** and not merged yet (stacks can't cross repos) — this also **pauses the whole stack** at that issue (Step 2 stop rule)
-- A dependency lacks `go` and so isn't implemented yet
-- `gh stack` is not available
-
-**Merging** is gated by the user: Step -2 merges only PRs labelled `to_merge` (own) or approved (others') with green CI, following `gh-merge-stack` (bottom-up, one `+ <title>` merge commit per PR). The user can also run `/gh-merge-stack <top-pr>` directly.
-
----
+- An issue joins the spec's stack when every dependency is merged/closed or is a layer of that stack (same repo, same dir), no PR in the stack has `CHANGES_REQUESTED`, and it has `ready` + `go`.
+- **Stop rule:** walking by layer, the first issue that lacks `go` or waits for a cross-repo/cross-dir dependency to merge pauses the stack; only same-layer issues that don't depend on it may still be taken. Reported in `notes` as "stack paused: …".
+- Never stack across repos or dirs; never start a second stack for the same spec/dir.
+- `gh stack` missing → don't install it; deps with open PRs stay blocked; suggest `gh extension install github/gh-stack` in **Notes**.
+- Merging is gated by the user: only `merge.py` merges, only `to_merge` (own) or approved (others') with green required checks, bottom-up. The user can run it directly: `! ~/.claude/skills/gh-implement-issues/scripts/merge.py [<top-pr>]`.
 
 ## Rules
 
-- **One PR per issue. No exceptions.**
-- **One issue per fork.** The fork implements exactly one issue (plus any PR feedback), then returns.
+- **One PR per issue. One issue per fork.** No exceptions.
 - **Don't over-implement.** Stick to the issue's scope.
-- **Every PR illustrates its changes.** It has an Illustration section built from the actual diff (see **PR illustration**).
-- **Check before push.** Run the project's format, lint, and test commands. For Elixir changes, run the `as-me` style pass before them.
-- When addressing PR feedback, create a new commit (never amend). Rebasing upper stack layers via `gh stack rebase` is fine.
-- **Never stack across repos or target directories.** A stack lives in one git repo.
-- **One stack per spec per target directory.** Grow it layer by layer; never start a parallel stack for the same spec.
-- **Merge only cleared PRs.** Only via Step -2: `to_merge` label (own) or approval (others'), green required checks, bottom-up. Never `--admin`, never squash, never merge anything else.
+- **Every PR illustrates its changes.**
+- **Check before push.** Format, lint, tests; `as-me` style pass first for Elixir. `finish.py` runs the configured check as a last gate.
+- Feedback fixes are new commits (never amend); `gh stack rebase` of upper layers is fine.
+- **Merge only via `merge.py`.** Never `--admin`, never squash, never merge anything else.
+- **Don't redo what the scripts did.** No manual `gh issue list` / label edits / PR-feedback scans in the fork — trust the state file; re-run `state.py` (read-only) only if something looks stale.

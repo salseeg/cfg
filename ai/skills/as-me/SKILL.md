@@ -40,6 +40,17 @@ Spawn a single subagent per file that applies **all three** Elixir code skills t
 - Each subagent reads the file, applies the relevant skill rules, and edits the file directly.
 - After all subagents complete, summarize what was changed: list each file and the changes made.
 
+### Inline mode (no Agent tool)
+
+When the Agent tool isn't available — e.g. running inside a fork or subagent, which can't spawn further subagents — do the same work in the current context instead of skipping or approximating it:
+
+1. Read the skill files listed in the reference section below with the Read tool, once: `me-test-writing` if any `*.exs` changed; `elixir`, `elixir-functions`, `elixir-module` if any `*.ex` changed.
+2. Process the changed files **one at a time**: read the file, check it against the full rule set for its type (same checklist as the subagent instructions above), edit it in place.
+3. Keep the scope to the changed files and to style — no behaviour changes, no refactors outside them.
+4. Summarize per file as in the normal mode, and state that the pass ran inline.
+
+On large change sets (many files) still go file by file; don't load all file contents up front.
+
 ## Reference: Skill Instructions to Include in Subagent Prompts
 
 When spawning subagents, read the actual skill files to get current instructions:
