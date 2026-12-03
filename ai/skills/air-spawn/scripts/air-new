@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Builds the native air-new client on first run (or when src/ changed), then execs it.
+# exec matters: Air identifies the process that connects to its socket, and grants a
+# permanent "Allow" only to a native binary — not to bash/python.
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+SKILL_DIR="$(dirname "$(dirname "$SELF")")"
+SRC="$SKILL_DIR/src"
+BIN="$SKILL_DIR/bin/air-new"
+
+if [[ ! -x "$BIN" ]] || [[ -n "$(find "$SRC" -newer "$BIN" -type f -print -quit)" ]]; then
+  command -v go >/dev/null || { echo "air-new: 'go' is required to build the client" >&2; exit 1; }
+  mkdir -p "$(dirname "$BIN")"
+  echo "air-new: building $BIN (Air will ask to Allow the new binary once)" >&2
+  (cd "$SRC" && go build -trimpath -o "$BIN" .)
+fi
+
+exec "$BIN" "$@"
