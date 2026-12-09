@@ -17,6 +17,7 @@ Pick up unblocked issues from a spec's dependency tree and implement them, creat
 | `$S/state.py [--spec S] [--issues 1,2] [--apply] [--no-logs]` | Closes issues whose PR merged into a landed base. Unblocks `blocked` → `ready` (+`stacked`). Finds PRs with new feedback (reviews, unresolved threads, conversation comments newer than the last commit), failed CI (with log tail), conflicts. Maps stacks. Picks the next issue (layer order, stop rule, cross-dir waits, CHANGES_REQUESTED freeze). | JSON: `fork_needed`, `next` (number, body, dir, branch, base, stack_top_pr, …), `prs[]` with `feedback`/`ci_failed`, `stacks`, `notes`, `actions` |
 | `$S/state.py --report [--feedback-prs 1,2] [--merged 3,4]` | Step 5 review report | Markdown |
 | `$S/finish.py <issue> --body-file F [--repo R]` | Runs the project check, pushes (`gh stack push` or `git push -u`), creates the PR with the right `--base`, `gh stack link`, adds `in_review` labels, runs `state.py --apply` to unblock downstream. On failure labels the issue `in-progress`. | JSON `{ok, pr, url, base, stacked, …}` |
+| `$S/review.py <pr> --findings F.json [--level high] [--dry-run]` | Posts the `/code-review` findings as one GitHub review (`COMMENT`): inline comment per finding on diff lines (severity, summary, failure scenario, **recommendation**), findings outside the diff in the review body. Everything carries the self-review marker, so `state.py` ignores it until the owner replies in a thread. Skips if already posted for the head commit. | JSON `{ok, url, inline, outside_diff, tally}` |
 
 Without `--apply` `state.py` is read-only (labels/closes listed under `actions`).
 
@@ -81,6 +82,7 @@ Executed by the fork. Read `$SP/gh-state.json` (path from the directive) — it 
 For each PR in `prs[]` whose `feedback` is non-empty (items: `review` body, `thread` with path/line/comments, `conversation` comment):
 
 1. Check out the branch (`gh stack checkout <pr>` for a stack layer, else `git checkout <head> && git pull`)
+   **Self-review threads** (first comment starts with `<!-- gh-implement:self-review -->`) appear only after the owner replied: the reply is the instruction — apply the comment's recommendation, or what the reply asks instead; a "no / won't fix" reply needs no change. A conversation comment answering the self-review's "Outside the diff" findings: read that review (`gh api repos/<pr-repo>/pulls/<pr>/reviews`).
 2. Fix each point. Elixir files touched → **style pass** (see C.3). Run the project's format/lint/test commands.
 3. New commit (never amend), push. Stack: `gh stack rebase --upstack` (on conflict: resolve, `git add`, `gh stack rebase --continue`), `gh stack push`.
 4. If the shape of the change moved, refresh the PR's **Illustration** (`gh pr edit <pr> --body-file …`).
@@ -133,6 +135,11 @@ If `next` is null, skip to the summary. Otherwise `next` has `number`, `title`, 
    - [ ] …
    ```
 7. **Finish:** `cd <next.dir> && $S/finish.py <number> --body-file $SP/pr-<number>.md --repo <ISSUES_REPO>`. It pushes, creates the PR, links the stack, labels `in_review` and unblocks downstream. CI is not awaited. If it exits 1, read the error, fix (new commit) and re-run it; if it can't be fixed this cycle, leave the issue `in-progress` (finish.py set it) and explain in **Notes**.
+8. **Self-review** (only after `finish.py` succeeded with a new PR; never in A/B fix cycles):
+   - In `next.dir`, invoke the `code-review` skill with args `high <pr>` — **no** `--comment`/`--fix` (posting is done by `review.py`, fixing is the owner's call). It reviews the PR's own diff (for a stacked PR, only this layer). A fork has no Agent tool, so it runs its review inline.
+   - Take its verified findings (the `ReportFindings` list, or its text) and write `$SP/review-<pr>.json`: a list of `{path, line, severity, summary, failure_scenario, recommendation}` — `path` repo-relative, `line` on the PR's new side. `recommendation` is yours: a concrete action for that place (what to change and how, 1–3 sentences, a short code snippet if it helps), or "leave as is — <why>" when the finding is debatable.
+   - `cd <next.dir> && $S/review.py <pr> --findings $SP/review-<pr>.json` (no findings → `[]`, still post it). Don't fix the findings yourself.
+   - Review or posting fails → the PR stays as is; note it in **Notes**.
 
 #### PR illustration
 
@@ -173,7 +180,7 @@ Updated: <timestamp>
 - #<pr> — <title> — `<sha8>` into <trunk>
 
 ## Completed
-- #<num> — <title> — PR: <url> — <status: open|merged> — <stacked on #<dep-pr> | base: <default-branch>>
+- #<num> — <title> — PR: <url> — <status: open|merged> — <stacked on #<dep-pr> | base: <default-branch>> — self-review: <tally | failed>
 
 ## Stacks
 - <bottom-branch> → … → <top-branch> (PRs #a → #b → #c)
@@ -216,6 +223,7 @@ One linear stack per spec per target directory, ordered by layer, via the `gh st
 - **One PR per issue. One issue per fork.** No exceptions.
 - **Don't over-implement.** Stick to the issue's scope.
 - **Every PR illustrates its changes.**
+- **Every new PR gets a self-review** (`code-review high` → `review.py`): findings with recommendations, left for the owner; fixed only when the owner replies in the thread.
 - **Check before push.** Format, lint, tests; `as-me` style pass first for Elixir. `finish.py` runs the configured check as a last gate.
 - Feedback fixes are new commits (never amend); `gh stack rebase` of upper layers is fine.
 - **Merge only via `merge.py`.** Never `--admin`, never squash, never merge anything else.

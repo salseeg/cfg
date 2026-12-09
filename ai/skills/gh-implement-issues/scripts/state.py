@@ -16,6 +16,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ghlib as g  # noqa: E402
 
+SELF_REVIEW = "<!-- gh-implement:self-review -->"  # review.py MARKER
+
 FAILED = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR"}
 
 
@@ -111,14 +113,16 @@ class State:
         cutoff = commits[-1]["commit"]["committedDate"] if commits else ""
         items = []
         for r in p["reviews"]["nodes"]:
-            if r["submittedAt"] and r["submittedAt"] > cutoff and r["state"] not in ("APPROVED", "PENDING") and r["body"].strip():
+            if (r["submittedAt"] and r["submittedAt"] > cutoff and r["state"] not in ("APPROVED", "PENDING")
+                    and r["body"].strip() and SELF_REVIEW not in r["body"]):
                 items.append({"kind": "review", "state": r["state"], "by": (r["author"] or {}).get("login"),
                               "body": r["body"], "url": r["url"]})
         for t in p["reviewThreads"]["nodes"]:
             if t["isResolved"]:
                 continue
             cs = t["comments"]["nodes"]
-            if cs and max(c["updatedAt"] for c in cs) > cutoff:
+            # self-review threads count only once the owner replied (the reply is the instruction)
+            if cs and max(c["updatedAt"] for c in cs) > cutoff and not all(SELF_REVIEW in c["body"] for c in cs):
                 items.append({"kind": "thread", "path": cs[0]["path"], "line": cs[0]["line"] or cs[0]["originalLine"],
                               "outdated": t["isOutdated"],
                               "comments": [{"by": (c["author"] or {}).get("login"), "body": c["body"]} for c in cs],
