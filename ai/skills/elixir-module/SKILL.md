@@ -16,6 +16,53 @@ For function-level structure (30-40 line max, pipe/select/railway shapes), see t
 
 In both ladders: try each step in order, stop as soon as you're under the limit.
 
+## Structure at First Glance
+
+The line limit is a floor, not the goal. A reader opening any file, or listing any folder, should see *what the parts are and how they connect* within seconds — before reading a single function body. These rules apply at any size, well under the limit.
+
+1. **First-screen test.** The first paragraph of `@moduledoc` plus the first public function read as a table of contents. The main function is a sequence of named steps (see the elixir-functions *declarative* body), not anonymous `fn`s and mechanics.
+
+   ```elixir
+   # BAD — the algorithm hides in anonymous fns and generic names
+   def run(kind, now) do
+     repo = Notifications.repo()
+     kind
+     |> ready_subscriptions()
+     |> Enum.group_by(& &1.wallet)
+     |> Enum.flat_map(fn {wallet, subs} -> repo |> due(wallet, subs, now) |> first(2) end)
+     |> Enum.filter(&claim(repo, &1, now))
+     |> deliver_all(repo, now, 5_000)
+   end
+
+   # GOOD — the steps are the story
+   def pass(channel, now) do
+     channel
+     |> Plan.due(now)
+     |> Enum.filter(&SentLog.claim(&1, now))
+     |> deliver_all(channel, now)
+   end
+   ```
+
+2. **Processes stay plumbing.** A GenServer callback that does more than dispatch (`:tick -> Delivery.pass(channel, now)`) extracts its logic *now*, not when the module hits the limit. The process module then reads as: what it owns, when it wakes, what it calls.
+
+3. **A record's lifecycle lives with its schema.** When code outside a schema module queries or updates the schema's *state* fields (`sent_at`, `attempts`, `next_attempt_at`, `status`…), those transitions belong in the schema module (or `Schema.Lifecycle` when large): `SentLog.claim/2`, `SentLog.mark_sent/2`, `SentLog.mark_failed/3`, `SentLog.due?/2`. An anemic schema next to a module full of `update_all(set: …)` on it means the central domain concept has no name.
+
+4. **Variants through a behaviour, not string switches.** When `case kind do "a" -> …; "b" -> … end`, or a `%{"a" => config, "b" => config}` map, appears in two or more places, define a `@behaviour` with the varying parts (`ready?/0`, `deliver/2`, `limits/0`) and resolve the module once at the boundary (`Channel.module!(kind)`). From there on, code passes the module, not the string.
+
+5. **`@moduledoc` shape.** First line: what the module owns, one sentence. Then its role in the namespace and its siblings. Guarantees, trade-offs and rationale go to the spec — link it (`see pq_x § Y`) — keeping the moduledoc around 10 lines. A 30-line essay above the code buries the structure it should reveal.
+
+   ```elixir
+   @moduledoc """
+   One sender process per channel: every 5 s runs `Delivery.pass/2`.
+
+   Siblings: `Delivery.Plan` picks what is due, `Delivery.SentLog` claims and
+   records, `Channel` implementations deliver. Guarantees: pq_recovery_services
+   § Subscribing and sending.
+   """
+   ```
+
+6. **The folder tree is the architecture.** A folder with more than ~6 files of mixed roles (schemas, processes, adapters, contexts) groups them by axis: `delivery/`, `channels/telegram/`, `channels/webhook/`. A singular/plural pair of sibling files (`telegram_link.ex` + `telegram_links.ex`) becomes `telegram/link.ex` (schema) + `telegram/links.ex` (operations).
+
 ## No Compressing to Fit
 
 The limit is met by **moving responsibility out**, never by squeezing the same code into fewer lines. Forbidden as a way to get under the limit:
@@ -288,7 +335,7 @@ When to create a **new top-level context** vs a **sub-namespace**:
 
 7. **Facade is optional.** See *When to Add a Facade*. Internal-only namespaces don't need one — direct calls between siblings are fine.
 
-8. **`@moduledoc` explains the split.** After splitting, each module's `@moduledoc` should name what it owns and reference its siblings, so a reader landing anywhere understands the namespace.
+8. **`@moduledoc` explains the split.** After splitting, each module's `@moduledoc` names what it owns and references its siblings, so a reader landing anywhere understands the namespace. Shape: see *Structure at First Glance* rule 5.
 
 9. **Multi-alias consistency.** Use the codebase's dominant style for `alias Foo.{Bar, Baz}` vs one directive per line — the check compares against the whole project, not a single module. Reported by `Credo.Check.Consistency.MultiAliasImportRequireUse` (warning).
 

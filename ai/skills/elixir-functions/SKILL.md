@@ -13,13 +13,16 @@ A function is read as one unit, without scrolling. 30-40 lines is a smell, not a
 2. **One level of branching.** A `case` inside a `case` branch means `with` or extract.
 3. **Declarative or implementive, not alternating.** Either the body calls named helpers, or it does the work. A one-liner between named calls is fine; a multi-line logic block between them is not.
 4. **Standalone names.** The name must make sense in a stack trace without seeing the caller: `apply_discount`, not `step_three` or `prepare_for_validation`. If the best name says *where* the code runs, keep it inline. Exception: `do_foo/N` recursion accumulators.
+   - **Domain, not mechanics.** `run`, `pass`, `set`, `first`, `settle`, `process`, `handle`, `logs`, `data` name *how*, not *what*. They are fine only when the module supplies the noun (`SentLog.mark_sent/2`, `Sender.run/1` as the module's single entry point). `first(sends, 2)` → `limit_per_wallet(sends, 2)`; `set(repo, key, sent_at: now)` → `SentLog.mark_sent(key, now)`.
+   - **One name, one job.** Same name with another arity is the same operation (defaults, or a `do_` accumulator). `insert/4` opening a transaction and `insert/5` checking limits and inserting are two names: `subscribe_in_transaction/4`, `insert_within_limit/5`.
 5. **Depth budget of two.** Orchestrator and its workers. If understanding needs a third hop, the splits destroyed locality.
 6. **Extract only for reuse or shape.** Used in two places, or complex enough that inlining breaks the parent's shape. A 3-line transform used once stays inline.
 7. **Subject first.** The main argument comes first so the call pipes: `["Stopping ", run_dir] |> log(:info)`. Build messages as iolists, not interpolation.
 8. **One return shape per function.** Never `nil` on one path and `{:error, _}` on another.
 9. **No defensive checks mid-pipe.** No nil guards, no error-tuple handling between steps. Wrong data crashes.
 10. **Fail closed at security boundaries.** When a branch decides access, enumerate the values that allow it and reject everything else. A catch-all that passes through is a hole.
-11. **`try`/`rescue` is not a shape.** Only at the boundary with a library that raises, alone in its own function.
+11. **Normalize once, at the boundary.** Downcasing, trimming, casting happen where input enters (controller, public context function), not in every private helper (`String.downcase(wallet)` in five places). Infrastructure handles (`repo`, config) are fetched where used, not threaded as a parameter through a chain of helpers.
+12. **`try`/`rescue` is not a shape.** Only at the boundary with a library that raises, alone in its own function.
 
 ## Clauses
 
@@ -135,7 +138,8 @@ If the codebase has no `go_on`, add it to a shared utility module. Use `Ecto.Mul
 
 - One primary shape, recognizable at a glance
 - One level of branching
-- Names stand alone without the caller
+- Names stand alone without the caller, say domain not mechanics; one name per job across arities
+- Input normalized once at the boundary; no `repo` threaded through helpers
 - Two hops max from the public function to the work
 - Clauses: one-liners, plus at most one multi-line clause, first or last
 - One return shape
