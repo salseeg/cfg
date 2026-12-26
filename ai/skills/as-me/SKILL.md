@@ -1,61 +1,87 @@
 ---
 name: as-me
-description: Review and improve changed Elixir files to match the user's coding style. Use when the user says "as me", "review as me", "fix as me", "clean up like I would", or wants changed files checked against their personal Elixir conventions. Runs test-writing rules on *.exs files and Elixir code style (elixir, elixir-functions, elixir-module) on *.ex files.
+description: Review and improve changed Elixir files to match the user's coding style. Use when the user says "as me", "review as me", "fix as me", "clean up like I would", or wants changed files checked against their personal Elixir conventions. Accepts optional paths or a git range. Runs test-writing rules on *_test.exs files and Elixir code style (elixir, elixir-functions, elixir-module) on *.ex files.
+argument-hint: "[paths | git range]"
 ---
 
 # As-Me: Apply Personal Code Style to Changes
 
-Review changed Elixir files and apply the user's established coding conventions via subagents.
+Bring changed Elixir code to the user's conventions. Style only: behaviour stays the same. The rules live in the skills listed under *Rules*; this file only says what to check, how to split the work and how to verify it.
 
-## Gather Changed Files
+## 1. Select files
 
-1. Collect changed files from **all available sources**, deduplicating:
-   - Git staged files: `git diff --cached --name-only --diff-filter=ACMR`
-   - Git unstaged files: `git diff --name-only --diff-filter=ACMR`
-   - Any files mentioned in the current conversation context
-2. Filter to only `.ex` and `.exs` files that exist on disk.
-3. If the working directory is a monorepo with sub-projects (e.g. `chat/`, `platform/`, `toolbox/`), run git commands in each sub-project that is a git repo.
+- **Paths given** → those files. Their scope is their diff against the base; a file with no diff is in scope whole.
+- **Git range given** → files changed in that range.
+- **Nothing given** → everything the current branch changes: committed, staged, unstaged and untracked. In a monorepo, run this in each sub-project that is its own git repo:
 
-## Process Files
+```bash
+cd "$(git rev-parse --show-toplevel)"
+base=$(git merge-base origin/HEAD HEAD)   # stacked branch: use the parent branch instead of origin/HEAD
+{
+  git diff -M --name-status --diff-filter=ACMR "$base" | awk -F'\t' '$1 != "R100" {print $NF}'
+  git ls-files --others --exclude-standard
+} | grep -E '(\.ex|_test\.exs)$' | sort -u
+```
 
-### For each `*.exs` file (tests) — run one subagent per file
+`R100` is a pure rename: moved code is not changed code, leave it alone.
 
-Spawn a subagent with the **me-test-writing** skill instructions. The subagent prompt must include:
+| File | Rules |
+|---|---|
+| `*_test.exs` | me-test-writing |
+| `*.ex` (including `test/support/`) | elixir, elixir-functions, elixir-module |
+| other `*.exs` (`mix.exs`, config, `.formatter.exs`, `test_helper.exs`, migrations) | skip |
 
-- The full content of the test file
-- The skill instructions (reproduced below in the reference section)
-- Instruction: "Review this test file and apply fixes directly. Keep test cases under 30-40 lines, extract common code to helpers, name helpers descriptively, place helpers after their usage site (or at file end if shared). Minimal comments."
+No files left → say so and stop.
 
-### For each `*.ex` file (code) — run one subagent per file
+## 2. Scope of edits
 
-Spawn a single subagent per file that applies **all three** Elixir code skills together. The subagent prompt must include:
+- Edit only functions, tests and module-level parts that the diff touches (`git diff -M "$base" -- <file>`). A new or untracked file is in scope whole.
+- Violations in untouched code are reported, not fixed.
+- No behaviour changes: same return values, errors, side effects and public API. If a rule can only be met by changing behaviour, report it.
+- Code that already follows the rules stays as it is. No edits for the sake of editing.
 
-- The full content of the code file
-- The combined skill instructions for: **elixir**, **elixir-functions**, **elixir-module**
-- Instruction: "Review this Elixir module and apply fixes directly. Check for: assertive code over defensive programming, proper function structure (pipe/select/railway shapes, 30-40 line max), module organization (300-line limit, correct split axis if needed), idiomatic patterns. Fix issues in place."
+**When rules conflict:** the skills below win, then the project's `STYLE.md`, then the surrounding code. A project's `CLAUDE.md` may override the skills explicitly (e.g. the line limit).
 
-## Execution
+## 3. Apply
 
-- Run all subagents in parallel (one per file).
-- Each subagent reads the file, applies the relevant skill rules, and edits the file directly.
-- After all subagents complete, summarize what was changed: list each file and the changes made.
+Before the first edit, copy the selected files to a temporary directory, keeping their relative paths. They may hold uncommitted work, so git cannot restore them.
 
-### Inline mode (no Agent tool)
+**Up to 5 files, or no Agent tool (fork, subagent) → inline.** Read the needed skills once, then go file by file: read, check against the full rules, edit. Don't load all files up front, and don't approximate the rules from memory.
 
-When the Agent tool isn't available — e.g. running inside a fork or subagent, which can't spawn further subagents — do the same work in the current context instead of skipping or approximating it:
+**More than 5 files → subagents, at most 5 in parallel.** Group files by namespace, keeping a module and its test together. Each prompt contains:
 
-1. Read the skill files listed in the reference section below with the Read tool, once: `me-test-writing` if any `*.exs` changed; `elixir`, `elixir-functions`, `elixir-module` if any `*.ex` changed.
-2. Process the changed files **one at a time**: read the file, check it against the full rule set for its type (same checklist as the subagent instructions above), edit it in place.
-3. Keep the scope to the changed files and to style — no behaviour changes, no refactors outside them.
-4. Summarize per file as in the normal mode, and state that the pass ran inline.
+- its file list, and the base or range to diff against
+- the paths of the skill files for its file types and of the project's `STYLE.md`, to be read first
+- section 2 of this file, verbatim
+- "Edit only the files in your list. Don't create, move or delete files, and don't run mix. Return cross-file changes as proposals."
+- the report format from section 5
 
-On large change sets (many files) still go file by file; don't load all file contents up front.
+**Cross-file changes** are splitting a module, moving a helper to `test/support/`, or renaming something used in other files. Subagents only propose them. After all subagents finish, the main agent merges duplicate proposals and applies them one at a time, updating every caller. Apply only those the diff calls for; report the rest.
 
-## Reference: Skill Instructions to Include in Subagent Prompts
+## 4. Verify
 
-When spawning subagents, read the actual skill files to get current instructions:
+In each affected project, using its own commands from `CLAUDE.md` (e.g. platform needs `MIX_TARGET=host`):
 
-- **me-test-writing**: `/home/salseeg/.claude/skills/me-test-writing/SKILL.md`
-- **elixir**: `/home/salseeg/.claude/skills/elixir/SKILL.md`
-- **elixir-functions**: `/home/salseeg/.claude/skills/elixir-functions/SKILL.md`
-- **elixir-module**: `/home/salseeg/.claude/skills/elixir-module/SKILL.md`
+1. `mix format` on the edited files only
+2. `mix compile --warnings-as-errors`
+3. `mix credo --strict` on the edited files, if the project has credo
+4. the edited test files, plus the tests of the edited modules
+
+If something fails, check whether it also failed before the pass. Caused by the pass → fix it, or undo that edit using the copy from step 3; never `git checkout` / `git restore`, which would drop the user's uncommitted work. Not caused by the pass → leave it and report it. A check that cannot run is reported as not run.
+
+Don't stage or commit.
+
+## 5. Report
+
+- **Changed:** `file:line` — rule — what changed
+- **Noticed, not changed:** `file:line` — rule — why it was left (untouched code, behaviour change, cross-file)
+- **Checks:** result of each check, and whether the pass ran inline or with subagents
+
+## Rules
+
+Always read the current files; don't restate their rules in prompts.
+
+- **me-test-writing**: `~/.claude/skills/me-test-writing/SKILL.md`
+- **elixir**: `~/.claude/skills/elixir/SKILL.md`
+- **elixir-functions**: `~/.claude/skills/elixir-functions/SKILL.md` (finish with its *Review checklist*)
+- **elixir-module**: `~/.claude/skills/elixir-module/SKILL.md`
