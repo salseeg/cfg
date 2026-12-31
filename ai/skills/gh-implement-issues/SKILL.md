@@ -14,9 +14,10 @@ Pick up unblocked issues from a spec's dependency tree and implement them, creat
 | Script | Does | Output |
 |---|---|---|
 | `$S/merge.py [--json] [--dry-run] [PR\|branch]` | Merges cleared PRs bottom-up (`to_merge` own / approved others', green required CI, async merge API, `+ <title>` merge commit). Stops at pending CI, conflict, failure. Never waits, never touches the working copy. | Markdown table, or JSON `{merged, rows, next_not_cleared}` |
-| `$S/state.py [--spec S] [--issues 1,2] [--apply] [--no-logs]` | Closes issues whose PR merged into a landed base. Unblocks `blocked` → `ready` (+`stacked`). Finds PRs with new feedback (reviews, unresolved threads, conversation comments newer than the last commit), failed CI (with log tail), conflicts. Maps stacks. Picks the next issue (layer order, stop rule, cross-dir waits, CHANGES_REQUESTED freeze). | JSON: `fork_needed`, `next` (number, body, dir, branch, base, stack_top_pr, …), `prs[]` with `feedback`/`ci_failed`, `stacks`, `notes`, `actions` |
+| `$S/state.py [--spec S] [--issues 1,2] [--apply] [--no-logs]` | Closes issues whose PR merged into a landed base. Unblocks `blocked` → `ready` (+`stacked`). Finds PRs with open feedback (reviews, unresolved threads, conversation comments not yet answered via `addressed.py` — a later push alone never clears them), failed CI (with log tail), conflicts. Maps stacks. Picks the next issue (layer order, stop rule, cross-dir waits, CHANGES_REQUESTED freeze). | JSON: `fork_needed`, `next` (number, body, dir, branch, base, stack_top_pr, …), `prs[]` with `feedback`/`ci_failed`, `stacks`, `notes`, `actions` |
 | `$S/state.py --report [--feedback-prs 1,2] [--merged 3,4]` | Step 5 review report | Markdown |
 | `$S/finish.py <issue> --body-file F [--repo R]` | Runs the project check, pushes (`gh stack push` or `git push -u`), creates the PR with the right `--base`, `gh stack link`, adds `in_review` labels, runs `state.py --apply` to unblock downstream. On failure labels the issue `in-progress`. | JSON `{ok, pr, url, base, stacked, …}` |
+| `$S/addressed.py <pr> --url U [--url …] --body "…" [--dry-run]` | Answers feedback items (their `url` from the state file) after the fix is pushed: a reply in each thread, one linking PR comment for review/conversation items. Carries the addressed marker, the only thing besides resolving the thread that clears feedback in `state.py`. | JSON `{ok, posted}` |
 | `$S/review.py <pr> --findings F.json [--level high] [--dry-run]` | Posts the `/code-review` findings as one GitHub review (`COMMENT`): inline comment per finding on diff lines (severity, summary, failure scenario, **recommendation**), findings outside the diff in the review body. Everything carries the self-review marker, so `state.py` ignores it until the owner replies in a thread. Skips if already posted for the head commit. | JSON `{ok, url, inline, outside_diff, tally}` |
 
 Without `--apply` `state.py` is read-only (labels/closes listed under `actions`).
@@ -86,7 +87,8 @@ For each PR in `prs[]` whose `feedback` is non-empty (items: `review` body, `thr
 2. Fix each point. Elixir files touched → **style pass** (see C.3). Run the project's format/lint/test commands.
 3. New commit (never amend), push. Stack: `gh stack rebase --upstack` (on conflict: resolve, `git add`, `gh stack rebase --continue`), `gh stack push`.
 4. If the shape of the change moved, refresh the PR's **Illustration** (`gh pr edit <pr> --body-file …`).
-5. Return to the default branch.
+5. **Answer every item** (after the push succeeded): `$S/addressed.py <pr> --url <item url> --body "Fixed in <sha8>: <what changed>"`, one call per distinct answer. "Won't fix" replies get `--body "No change, as you asked."`. Not fixed → don't answer; it stays open and goes to **Notes**. Never resolve threads: that is the owner's call.
+6. Return to the default branch.
 
 ### B. Fix CI failures and conflicts
 

@@ -17,6 +17,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ghlib as g  # noqa: E402
 
 SELF_REVIEW = "<!-- gh-implement:self-review -->"  # review.py MARKER
+ADDRESSED = "<!-- gh-implement:addressed -->"  # addressed.py MARKER
+OURS = (SELF_REVIEW, ADDRESSED)  # our comments start with a marker; a reply that merely quotes one is the owner's
+URL_RE = re.compile(r"https://github\.com/\S+?#[\w-]+")
 
 FAILED = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR"}
 
@@ -109,12 +112,17 @@ class State:
     # ---------- Step 0 / 0.25 ----------
 
     def feedback(self, p):
-        commits = p["commits"]["nodes"]
-        cutoff = commits[-1]["commit"]["committedDate"] if commits else ""
+        """Feedback stays open until it is answered, whatever was pushed meanwhile.
+
+        Thread: cleared by resolving it, or by an addressed.py reply newer than the owner's words.
+        Review body / conversation comment: cleared by an addressed.py comment that links it.
+        """
         items = []
+        comments = p["comments"]["nodes"]
+        done = {u for c in comments if c["body"].startswith(ADDRESSED) for u in URL_RE.findall(c["body"])}
         for r in p["reviews"]["nodes"]:
-            if (r["submittedAt"] and r["submittedAt"] > cutoff and r["state"] not in ("APPROVED", "PENDING")
-                    and r["body"].strip() and SELF_REVIEW not in r["body"]):
+            if (r["submittedAt"] and r["state"] not in ("APPROVED", "PENDING", "DISMISSED") and r["url"] not in done
+                    and r["body"].strip() and not r["body"].startswith(OURS)):
                 items.append({"kind": "review", "state": r["state"], "by": (r["author"] or {}).get("login"),
                               "body": r["body"], "url": r["url"]})
         for t in p["reviewThreads"]["nodes"]:
@@ -122,13 +130,16 @@ class State:
                 continue
             cs = t["comments"]["nodes"]
             # self-review threads count only once the owner replied (the reply is the instruction)
-            if cs and max(c["updatedAt"] for c in cs) > cutoff and not all(SELF_REVIEW in c["body"] for c in cs):
+            ours = [c for c in cs if c["body"].startswith(OURS)]
+            owner = [c for c in cs if c not in ours]
+            answered = max((c["createdAt"] for c in ours), default="")
+            if owner and (cs[-1] in owner or max(c["updatedAt"] for c in owner) > answered):
                 items.append({"kind": "thread", "path": cs[0]["path"], "line": cs[0]["line"] or cs[0]["originalLine"],
                               "outdated": t["isOutdated"],
                               "comments": [{"by": (c["author"] or {}).get("login"), "body": c["body"]} for c in cs],
                               "url": cs[-1]["url"]})
-        for c in p["comments"]["nodes"]:
-            if c["createdAt"] > cutoff and "Generated with [Claude Code]" not in c["body"]:
+        for c in comments:
+            if c["url"] not in done and not c["body"].startswith(OURS) and "Generated with [Claude Code]" not in c["body"]:
                 items.append({"kind": "conversation", "by": (c["author"] or {}).get("login"), "body": c["body"], "url": c["url"]})
         return items
 

@@ -79,6 +79,8 @@ git -C toolbox status --short
 
 ## Output Format
 
+Always write the summary in English, whatever language the conversation, commits or issues are in.
+
 ```markdown
 # Day Summary — <date range>
 

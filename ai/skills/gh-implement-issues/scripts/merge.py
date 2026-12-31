@@ -81,8 +81,11 @@ def retrigger(repo, p):
 
 def check_state(repo, p):
     """None when green, else a stop reason."""
-    checks = g.gh_json("pr", "checks", str(p["number"]), "-R", repo, "--required",
-                       "--json", "name,state,bucket,link") or []
+    res = g.gh("pr", "checks", str(p["number"]), "-R", repo, "--required",
+               "--json", "name,state,bucket,link", check=False)
+    if res.returncode != 0 and "no checks reported" not in res.stderr:
+        raise RuntimeError(f"gh pr checks {p['number']} failed ({res.returncode}): {res.stderr.strip()[:800]}")
+    checks = json.loads(res.stdout) if res.returncode == 0 and res.stdout.strip() else []
     if not checks:
         return None
     buckets = {c["bucket"] for c in checks}
