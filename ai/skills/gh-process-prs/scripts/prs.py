@@ -5,6 +5,7 @@
   prs.py post <PR> --file F.json [--dry-run]                  post the owner's decisions and new comments
   prs.py verify <PR> --thread ID --body "…" [--dry-run]       comment that the implementer's fix is right
   prs.py clear <PR> [--dry-run]                               add `to_merge` (refuses while anything is open)
+  prs.py wait <PR> --phase P [--interval 90]                  block until the PR leaves phase P (run it in the background)
 
 Phases (the first that applies):
   no_review  no self-review was posted
@@ -22,12 +23,16 @@ F.json: {"head": "<sha the review was made on>",
 Writes only PR comments and the `to_merge` label. A thread is settled by a comment with the DONE marker
 (verify, or a reply with no_action); it stays unresolved on GitHub. Any later comment of the owner reopens it.
 
+`wait` only reads. It exits with one JSON line when the phase is no longer P, the owner wrote something new, or the PR
+was merged or closed. A change counts once two polls in a row agree and CI has ended (or ran for CI_PATIENCE).
+
 Markers and GitHub helpers come from gh-implement-issues, so both skills read a PR the same way.
 """
 import argparse
 import json
 import os
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 IMPL = os.path.expanduser("~/.claude/skills/gh-implement-issues/scripts")
@@ -37,12 +42,14 @@ from review import commentable  # noqa: E402
 from state import ADDRESSED, FAILED, OURS, SELF_REVIEW, URL_RE  # noqa: E402
 
 FOOTER = "Generated with [Claude Code]"  # state.py ignores conversation comments that carry it
+CI_PATIENCE = 45 * 60  # seconds `wait` holds a finished step back for CI that is still running
+MAX_ERRORS = 15  # failed polls in a row before `wait` gives up
 OUTSIDE = "### Outside the diff"
 # starts with a gh-implement marker, so state.py does not take it for the owner's instruction
 DONE = f"{SELF_REVIEW}\n<!-- gh-process-prs:done -->"
 
 PR_Q = """
-  number title url isDraft headRefName headRefOid baseRefName reviewDecision mergeStateStatus
+  number title url state isDraft headRefName headRefOid baseRefName reviewDecision mergeStateStatus
   author { login } labels(first: 30) { nodes { name } }
   closingIssuesReferences(first: 10) { nodes { number labels(first: 20) { nodes { name } } } }
   commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 60) { nodes { __typename
@@ -273,6 +280,44 @@ def clear(a):
     print(json.dumps({"ok": True, "dry_run": a.dry_run, "pr": a.pr, "ci_pending": p["ci_pending"], "base": p["base"]}))
 
 
+def owner_words(p):
+    """What waits for the implementer, one key per comment, so a new comment of the owner gives a new key."""
+    keys = {w["url"] for w in p["waiting"]}
+    return keys | {f"{t['id']}#{len(t['comments'])}" for t in p["threads"] if t["state"] == "implement"}
+
+
+def wait(a):
+    a.repo = repo_here(a)
+    known, last, since, errors = None, None, time.monotonic(), 0
+    while True:
+        try:
+            raw, p = load(a)
+            errors = 0
+        except Exception as e:  # network, rate limit, a half-read answer: try again, but never fail silently
+            errors += 1
+            if known is None or errors >= MAX_ERRORS:
+                sys.exit(f"#{a.pr}: gave up after {errors} failed poll(s): {e}")
+            time.sleep(a.interval)
+            continue
+        words = owner_words(p)
+        known = words if known is None else known
+        why = ("merged or closed" if raw["state"] != "OPEN" else
+               f"phase {a.phase} -> {p['phase']}" if p["phase"] != a.phase else
+               "new owner comment" if words - known else None)
+        now = (why, p["head_sha"], p["merge_state"], frozenset(words))
+        if now != last:
+            last, since = now, time.monotonic()
+        elif why:
+            # a failed check is already final news; otherwise a push is judged with its CI result
+            ci_open = p["ci_pending"] and not p["ci_failed"] and p["phase"] in ("recheck", "owner")
+            if raw["state"] != "OPEN" or not ci_open or time.monotonic() - since > CI_PATIENCE:
+                print(json.dumps({"pr": a.pr, "repo": p["repo"], "why": why, "state": raw["state"], "phase": p["phase"],
+                                  "head_sha": p["head_sha"], "ci_failed": p["ci_failed"], "ci_pending": p["ci_pending"],
+                                  "merge_state": p["merge_state"]}))
+                return
+        time.sleep(a.interval)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -293,6 +338,10 @@ def main():
     s = sub.add_parser("clear")
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(fn=clear)
+    s = sub.add_parser("wait")
+    s.add_argument("--phase", required=True, choices=("implement", "owner"))
+    s.add_argument("--interval", type=int, default=90)
+    s.set_defaults(fn=wait)
     for name, s in sub.choices.items():
         s.add_argument("--repo")
         if name != "status":

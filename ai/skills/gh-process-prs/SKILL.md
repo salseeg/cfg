@@ -1,8 +1,8 @@
 ---
 name: gh-process-prs
-description: First line of PR review, before the user's own, one PR per run. Takes a PR made by /gh-implement-issues from self-review to `to_merge` — fact-checks the self-review findings, posts the decisions as thread replies for the implementer, verifies later fixes in the code, gives the user the PR URL for their review, labels `to_merge` on their word. Writes only PR comments and that label, never code. Use when the user says "process PRs" or "process PR 1080", asks to go through self-reviews or PR comments, asks "are the comments addressed?", what to review next, or to mark a PR to merge.
+description: First line of PR review, before the user's own, one PR per run. Takes a PR made by /gh-implement-issues from self-review to `to_merge` — fact-checks the self-review findings, posts the decisions as thread replies for the implementer, verifies later fixes in the code, gives the user the PR URL for their review, labels `to_merge` on their word. Between steps it watches the PR and continues by itself. Writes only PR comments and that label, never code. Use when the user says "process PRs" or "process PR 1080", asks to go through self-reviews or PR comments, asks "are the comments addressed?", what to review next, or to mark a PR to merge.
 argument-hint: "[PR# | --spec slug]"
-allowed-tools: Bash, Read, Write, AskUserQuestion, Skill
+allowed-tools: Bash, Read, Write, AskUserQuestion, Skill, TaskStop
 ---
 
 # Process a PR
@@ -15,7 +15,7 @@ triage ──► (implementer) ──► recheck ──► owner ──► clear
                  └──────────────┴────────────┘
 ```
 
-The phase is read from GitHub (markers, thread state, labels), so nothing is kept between runs: run it again any time and it continues where each PR stands.
+The phase is read from GitHub (markers, thread state, labels), so nothing is kept between runs: run it again any time and it continues where each PR stands. Within a run nobody has to restart it: whenever the PR waits for someone else, a background watch wakes this session for the next step (see **Watch**).
 
 **One PR per run.** Read, report on, ask about and comment on that PR only, and don't start the next one when it is done. The rest of the stack matters only for merge order.
 
@@ -35,6 +35,7 @@ Talk to the user in their language. Everything on GitHub is in English.
 | `$P post <pr> --file F [--dry-run]` | Posts replies, the answer to "Outside the diff" findings and new inline comments. Refuses if the head moved since the review. File format: `$P --help`. |
 | `$P verify <pr> --thread ID --body "…"` | Comments in the thread that the fix is right. Settles the thread without resolving it; the implementer ignores the comment. |
 | `$P clear <pr>` | Adds `to_merge`. Refuses while a thread is unsettled, CI failed or there is a conflict. |
+| `$P wait <pr> --phase P` | Read-only, polls every 90 s (1 API point each). Blocks until the PR leaves phase `P` (`implement` or `owner`), the owner comments, or it is merged or closed; then prints one JSON line with `why` and the new `phase`. Always in the background. |
 
 ## Procedure
 
@@ -43,7 +44,7 @@ Talk to the user in their language. Everything on GitHub is in English.
 - Otherwise run `$P status [--spec S] --brief` and take the first row, top down, whose phase needs a reviewer: `no_review`, `triage`, `recheck` or `owner`. Skip `implement` and `cleared`. Say in one line which PR you took and why, and go on without asking.
 - Nothing to take → show the table, say what the PRs wait for, and stop.
 
-Then `$P status <pr> > $SP/pr-<pr>.json` (`SP` = scratchpad; add `--repo` when the number exists in several repos) and do the section for its phase. If that moves it to another reviewer phase, continue with the same PR. Stop when it waits for the implementer or the user.
+Then `$P status <pr> > $SP/pr-<pr>.json` (`SP` = scratchpad; add `--repo` when the number exists in several repos) and do the section for its phase. If that moves it to another reviewer phase, continue with the same PR. When it waits for the implementer or for the user's review, start the watch and end the turn.
 
 ### no_review
 
@@ -83,7 +84,7 @@ End by asking whether to post everything as recommended, with exceptions by numb
 
 ### implement — not yours
 
-The PR waits for the implementer. List what it waits for (replies, failed CI, conflict) and tell the user to run `/gh-implement-issues` in the implementer session. Then stop. When the fixes are pushed, running this skill again finds the PR in `recheck`.
+The PR waits for the implementer. List what it waits for (replies, failed CI, conflict) and tell the user to run `/gh-implement-issues` in the implementer session. Start the watch with `--phase implement` and end the turn. When the fixes are pushed and answered, it wakes this session and you go on with `recheck`.
 
 If a fix touches a file auto mode protects (`config/prod.exs`), say so by file name: the user has to allow it in the implementer session, approval in a GitHub comment doesn't count there.
 
@@ -102,7 +103,7 @@ If a fix touches a file auto mode protects (`config/prod.exs`), say so by file n
 | **partly / not done** | leave it open; draft a reply with exactly what is missing |
 | **new problem from the fix** | draft a new inline comment; say if it blocks the merge |
 
-Report a table: finding → what was done → test → result. Include CI, and say if you ran no tests. `verify` comments need no OK; new replies and comments do, as in triage. After those the PR waits for the implementer again.
+Report a table: finding → what was done → test → result. Include CI, and say if you ran no tests. `verify` comments need no OK; new replies and comments do, as in triage. After those the PR waits for the implementer again: do the `implement` section.
 
 If the same thread fails twice, stop looping: show the user both attempts and ask.
 
@@ -113,10 +114,10 @@ Give the full URL on its own line (`changes_url`), then:
 - where to look: the 2–4 places that carry the risk or a decision made above;
 - CI, conflicts, and which PR has to merge before it.
 
-Then wait. While the user reads:
+Then start the watch with `--phase owner` and end the turn. While the user reads:
 - They ask about the code → answer from the PR's version, briefly.
 - They want something changed → draft a comment and post it after their OK. The PR goes back to `implement`.
-- They commented on GitHub themselves → `status` shows it as `implement`. A question among those comments is for you: answer it here first.
+- They commented on GitHub themselves → the watch wakes you and `status` shows it as `implement`. A question among those comments is for you: answer it here first.
 
 ### Mark to merge
 
@@ -126,6 +127,25 @@ Only when the user says so for this PR ("ok", "mark it", "to merge"). A clean re
 
 Don't merge. The next `/gh-implement-issues` run merges cleared PRs bottom-up. Name any lower PR in the stack, or PR in another repo, that must go first.
 
+## Watch
+
+One watch per PR, started as the last thing in the turn, after everything is posted:
+
+`$P wait <pr> --phase <implement|owner> --repo <repo>` with Bash `run_in_background: true`. It exits when there is something to do, and that wakes the session. Don't poll, `sleep` or read its output meanwhile. Tell the user in one line what is being watched, and that it lasts as long as this session stays open.
+
+**When it wakes you:** run `$P status <pr>` afresh and do the section for the phase it shows, starting with one line on what happened ("#1080: fixes are pushed, rechecking").
+
+| `why` | Do |
+|---|---|
+| phase changed | that phase's section |
+| new owner comment | a question → answer it here; otherwise note it. Watch again with the current phase |
+| merged or closed | say so, end the run |
+| exit with an error | show it, start the watch once more; if it fails again, tell the user |
+
+- **A wake-up is not the user speaking.** It gives no consent: findings, new replies and `to_merge` still wait for their word. Show the table and end the turn, without a watch, while a decision is pending.
+- **Before you post or label anything on a watched PR, stop the watch** (`TaskStop` with its task id), or your own comment wakes you. Start a new one afterwards if the PR still waits.
+- Only this run's PR is watched. When it is cleared, merged or closed, or the user stops or moves to another PR, stop the watch.
+
 ## End of a run
 
-Finish with the PR's URL, its phase now, and the one thing needed next: from the user, or from the implementer. Add one line naming the next PR that needs a reviewer, for the next run.
+The run ends when the PR is `cleared`, merged or closed, or the user stops it. Finish with the PR's URL, its phase now, and the one thing needed next: from the user, or from the implementer. When a turn ends with a watch running, give the same, plus what is watched. Add one line naming the next PR that needs a reviewer, for the next run.
