@@ -4,6 +4,7 @@
   prs.py status [PR ...] [--spec SLUG] [--repo R] [--brief]   phase + open threads, bottom of the stack first
   prs.py post <PR> --file F.json [--dry-run]                  post the owner's decisions and new comments
   prs.py verify <PR> --thread ID --body "…" [--dry-run]       comment that the implementer's fix is right
+  prs.py resolve <PR> [--dry-run]                             resolve settled threads, reopen those the owner wrote in since
   prs.py clear <PR> [--dry-run]                               add `to_merge` (refuses while anything is open)
   prs.py wait <PR> --phase P [--interval 90]                  block until the PR leaves phase P (run it in the background)
 
@@ -20,8 +21,8 @@ F.json: {"head": "<sha the review was made on>",
          "outside":  {"review_url": "…", "body": "…"},              answer to "Outside the diff" findings
          "comments": [{"path": "…", "line": 1, "body": "…"}]}       new findings, on diff lines
 
-Writes only PR comments and the `to_merge` label. A thread is settled by a comment with the DONE marker
-(verify, or a reply with no_action); it stays unresolved on GitHub. Any later comment of the owner reopens it.
+Writes only PR comments, the resolved state of threads and the `to_merge` label. A thread is settled by a comment with the DONE marker
+(verify, or a reply with no_action); `resolve` then resolves it on GitHub. Any later comment of the owner reopens it.
 
 `wait` only reads. It exits with one JSON line when the phase is no longer P, the owner wrote something new, or the PR
 was merged or closed. A change counts once two polls in a row agree and CI has ended (or ran for CI_PATIENCE).
@@ -98,10 +99,14 @@ def thread_state(t, me):
 def analyse(p, me, repo):
     threads = []
     for t in p["reviewThreads"]["nodes"]:
-        if t["isResolved"] or not t["comments"]["nodes"]:
-            continue
         cs = t["comments"]["nodes"]
-        threads.append({"id": t["id"], "state": thread_state(t, me), "path": cs[0]["path"],
+        if not cs:
+            continue
+        state = thread_state(t, me)
+        # a resolved thread counts only when we settled it and the owner wrote in it afterwards
+        if t["isResolved"] and not (state == "implement" and any(c["body"].startswith(DONE) for c in cs)):
+            continue
+        threads.append({"id": t["id"], "state": state, "resolved": t["isResolved"], "path": cs[0]["path"],
                         "line": cs[0]["line"] or cs[0]["originalLine"], "outdated": t["isOutdated"], "url": cs[0]["url"],
                         "comments": [{"by": "implementer" if c["body"].startswith(OURS) else login(c), "body": c["body"]}
                                      for c in cs]})
@@ -262,6 +267,20 @@ def verify(a):
     print(json.dumps({"ok": True, "dry_run": True, "body": body} if a.dry_run else {"ok": True, "posted": reply(a.thread, body)}))
 
 
+def resolve(a):
+    _, p = load(a)
+    todo = [(t, "unresolve" if t["resolved"] else "resolve") for t in p["threads"] if t["resolved"] or t["state"] == "done"]
+    if not a.dry_run:
+        for t, verb in todo:
+            g.graphql("mutation($t:ID!){%sReviewThread(input:{threadId:$t}){thread{id}}}" % verb, t=t["id"])
+    out = {"resolve": [], "unresolve": []}
+    for t, verb in todo:
+        out[verb].append(t["url"])
+    left = [t["url"] for t in p["threads"] if t["state"] != "done"]
+    print(json.dumps({"ok": True, "dry_run": a.dry_run, "resolved": out["resolve"], "reopened": out["unresolve"],
+                      "unsettled": left}, indent=1))
+
+
 def clear(a):
     raw, p = load(a)
     unsettled = [t for t in p["threads"] if t["state"] != "done"]
@@ -335,6 +354,9 @@ def main():
     s.add_argument("--body", required=True)
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(fn=verify)
+    s = sub.add_parser("resolve")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(fn=resolve)
     s = sub.add_parser("clear")
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(fn=clear)

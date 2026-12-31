@@ -1,6 +1,6 @@
 ---
 name: gh-process-prs
-description: First line of PR review, before the user's own, one PR per run. Takes a PR made by /gh-implement-issues from self-review to `to_merge` — fact-checks the self-review findings, posts the decisions as thread replies for the implementer, verifies later fixes in the code, gives the user the PR URL for their review, labels `to_merge` on their word. Between steps it watches the PR and continues by itself. Writes only PR comments and that label, never code. Use when the user says "process PRs" or "process PR 1080", asks to go through self-reviews or PR comments, asks "are the comments addressed?", what to review next, or to mark a PR to merge.
+description: First line of PR review, before the user's own, one PR per run. Takes a PR made by /gh-implement-issues from self-review to `to_merge` — fact-checks the self-review findings, posts the decisions as thread replies for the implementer, verifies later fixes in the code, gives the user the PR URL for their review, labels `to_merge` on their word. Between steps it watches the PR and continues by itself. Writes only PR comments, resolved threads and that label, never code. Use when the user says "process PRs" or "process PR 1080", asks to go through self-reviews or PR comments, asks "are the comments addressed?", what to review next, or to mark a PR to merge.
 argument-hint: "[PR# | --spec slug]"
 allowed-tools: Bash, Read, Write, AskUserQuestion, Skill, TaskStop
 ---
@@ -19,7 +19,7 @@ The phase is read from GitHub (markers, thread state, labels), so nothing is kep
 
 **One PR per run.** Read, report on, ask about and comment on that PR only, and don't start the next one when it is done. The rest of the stack matters only for merge order.
 
-**It writes two things only: PR comments and the `to_merge` label.** No code, spec or doc edits, no commits, pushes or branch switches, no resolving threads, no issues, no merging, and no starting an implementer (no fork, no `/gh-implement-issues`). A wanted change, even a wording fix in a spec, becomes a comment. Scratch files go to the scratchpad.
+**It writes three things only: PR comments, the resolved state of settled threads (`$P resolve`), and the `to_merge` label.** No code, spec or doc edits, no commits, pushes or branch switches, no resolving a thread that isn't settled, no issues, no merging, and no starting an implementer (no fork, no `/gh-implement-issues`). A wanted change, even a wording fix in a spec, becomes a comment. Scratch files go to the scratchpad.
 
 **Two decisions are the owner's:** what to do with each finding (before anything is posted), and `to_merge`.
 
@@ -33,7 +33,8 @@ Talk to the user in their language. Everything on GitHub is in English.
 |---|---|
 | `$P status [PR …] [--spec S] [--brief]` | Phase and open threads per PR, bottom of the stack first. JSON, or a table with `--brief`. Without PR numbers: the user's own open PRs with a self-review or `in_review`. |
 | `$P post <pr> --file F [--dry-run]` | Posts replies, the answer to "Outside the diff" findings and new inline comments. Refuses if the head moved since the review. File format: `$P --help`. |
-| `$P verify <pr> --thread ID --body "…"` | Comments in the thread that the fix is right. Settles the thread without resolving it; the implementer ignores the comment. |
+| `$P verify <pr> --thread ID --body "…"` | Comments in the thread that the fix is right. Settles the thread; the implementer ignores the comment. |
+| `$P resolve <pr>` | Resolves every settled thread (verified, or answered with `no_action`), so the user sees only what is open. Reopens a resolved thread the user wrote in afterwards: the implementer doesn't see resolved ones. |
 | `$P clear <pr>` | Adds `to_merge`. Refuses while a thread is unsettled, CI failed or there is a conflict. |
 | `$P wait <pr> --phase P` | Read-only, polls every 90 s (1 API point each). Blocks until the PR leaves phase `P` (`implement` or `owner`), the owner comments, or it is merged or closed; then prints one JSON line with `why` and the new `phase`. Always in the background. |
 
@@ -109,7 +110,9 @@ If the same thread fails twice, stop looping: show the user both attempts and as
 
 ### owner — the user's own review
 
-Give the full URL on its own line (`changes_url`), then:
+First `$P resolve <pr>`: the user gets the PR with every solved thread resolved. It must report nothing under `unsettled`; otherwise the PR isn't ready for them.
+
+Then give the full URL on its own line (`changes_url`), then:
 - what the PR does, in one or two lines;
 - where to look: the 2–4 places that carry the risk or a decision made above;
 - CI, conflicts, and which PR has to merge before it.
@@ -117,7 +120,7 @@ Give the full URL on its own line (`changes_url`), then:
 Then start the watch with `--phase owner` and end the turn. While the user reads:
 - They ask about the code → answer from the PR's version, briefly.
 - They want something changed → draft a comment and post it after their OK. The PR goes back to `implement`.
-- They commented on GitHub themselves → the watch wakes you and `status` shows it as `implement`. A question among those comments is for you: answer it here first.
+- They commented on GitHub themselves → the watch wakes you and `status` shows it as `implement`. Run `$P resolve <pr>`, which reopens a resolved thread they wrote in. A question among those comments is for you: answer it here first.
 
 ### Mark to merge
 
